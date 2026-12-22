@@ -1,6 +1,6 @@
 # mcp-translate
 
-English | [中文](README_ZH.md)
+[English](readme.md) · **简体中文**
 
 分段翻译状态机 MCP server。针对"超长文本翻译越翻越差"的问题：把状态从对话上下文里搬出来，模型每轮只看一块。
 
@@ -105,7 +105,7 @@ pip install -e .        # 或：uv sync / pip install "mcp>=1.2.0"
 python smoke_test.py   # 端到端：stdio 握手 + 主流程 + 18 条回归（R1–R18）
 ```
 
-文件：`server.py`（MCP server）、`smoke_test.py`、`pyproject.toml`、`LICENSE`、`README.md`（英文）。
+文件：`server.py`（MCP server）、`smoke_test.py`、`pyproject.toml`、`LICENSE`、`readme.md`（英文）。
 
 ## 安全边界
 

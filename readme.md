@@ -1,6 +1,6 @@
 # mcp-translate
 
-English | [中文](README_ZH.md)
+**English** · [简体中文](readme-zh.md)
 
 A chunked translation state machine for MCP clients. It attacks the classic long-document failure mode — "the longer the session, the worse the translation" — by moving state out of the conversation: the model only ever sees one chunk per turn.
 
@@ -106,7 +106,7 @@ One chunk per turn — never translate the whole document in one go.
 python smoke_test.py   # end to end: stdio handshake + main flow + 18 regressions (R1-R18)
 ```
 
-Files: `server.py` (the MCP server), `smoke_test.py`, `pyproject.toml`, `LICENSE`, `README_ZH.md` (Chinese).
+Files: `server.py` (the MCP server), `smoke_test.py`, `pyproject.toml`, `LICENSE`, `readme-zh.md` (Chinese).
 
 ## Security boundary
 
