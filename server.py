@@ -170,11 +170,21 @@ def _job_path(job_id: str) -> Path:
     return _jobs_dir() / f"{job_id}.json"
 
 
+def _job_file(p) -> dict:
+    """Load one job file and normalise it. Every code path that scans job files
+    must come through here, or a job could be judged by its on-disk shape (a
+    refused attempt sitting in a slot) instead of the invariant."""
+    data = json.loads(Path(p).read_text(encoding="utf-8"))
+    if isinstance(data, dict):
+        _migrate(data)
+    return data
+
+
 def _read(job_id: str) -> dict | None:
     p = _job_path(job_id)
     if not p.exists():
         return None
-    return json.loads(p.read_text(encoding="utf-8"))
+    return _job_file(p)
 
 
 def _job(job_id: str) -> tuple[dict | None, dict | None]:
@@ -1105,46 +1115,145 @@ def _nested_only(src: str, term: str, glossary: dict) -> bool:
     return covered >= inner
 
 
-def _log_attempt(prev: dict, level: str, findings: list[dict],
-                 secs: float | None, keep: int = 8) -> list[dict]:
-    """One line per delivery, kept on the chunk.
+def _tries(job: dict, seq) -> int:
+    """Delivery attempts for one chunk, accepted or not.
 
-    `findings` only ever holds the *latest* attempt, so without this a finished
-    book cannot answer "why did this chunk need three tries" — the whole audit
-    trail was being overwritten by the successful retry. Kinds only: the texts
-    are already stored elsewhere and would double the file size.
-    """
-    log = list(prev.get("attempt_log") or [])
+    Rejected texts are never stored, so the counter cannot live on the slot any
+    more — it lives in `job["tries"]` and survives a refusal."""
+    return int((job.get("tries") or {}).get(str(seq), 0))
+
+
+def _trail(job: dict, seq) -> list[dict]:
+    """The live attempt log of one chunk (mutating: callers append)."""
+    return job.setdefault("trail", {}).setdefault(str(seq), [])
+
+
+def _trail_read(job: dict, seq) -> list[dict]:
+    """Same log, without creating it — for read-only status paths."""
+    return (job.get("trail") or {}).get(str(seq)) or []
+
+
+def _note_attempt(job: dict, seq, level: str, findings: list[dict],
+                  secs: float | None = None, keep: int = 8) -> list[dict]:
+    """One line per delivery, kept outside the slot.
+
+    It used to live on the chunk record, which meant a rejected attempt that was
+    never written — or a later retry — erased the trail of what happened before.
+    Kinds only: the texts would double the file size."""
     entry = {"at": time.strftime("%Y-%m-%dT%H:%M:%S"), "level": level,
              "kinds": [f.get("kind") for f in findings
                        if f.get("level") in ("error", "warn")]}
     if secs is not None:
         entry["secs"] = secs
+    log = _trail(job, seq)
     log.append(entry)
-    return log[-keep:]
+    del log[:-keep]
+    return log
+
+
+def _bump_try(job: dict, seq) -> int:
+    tries = job.setdefault("tries", {})
+    tries[str(seq)] = int(tries.get(str(seq), 0)) + 1
+    return tries[str(seq)]
+
+
+def _reject(job: dict, seq, text: str, findings: list[dict],
+            secs: float | None = None) -> int:
+    """Record a delivery that failed QC, without touching the slot.
+
+    Kinds, size, sha and a short head are enough for forensics; the full text is
+    deliberately dropped, because a rejected span must never reach the export.
+    The chunk therefore stays pending until it is accepted or its tries run out.
+    """
+    n = _bump_try(job, seq)
+    _note_attempt(job, seq, "error", findings, secs)
+    rej = job.setdefault("rejects", {}).setdefault(str(seq), [])
+    rej.append({"at": time.strftime("%Y-%m-%dT%H:%M:%S"), "tries": n,
+                "kinds": [f.get("kind") for f in findings
+                          if f.get("level") in ("error", "warn")],
+                "findings": findings,
+                "chars": len(text), "paras": len(_paragraphs(text)),
+                "text_sha": _sha(text), "head": text.strip()[:80]})
+    del rej[:-8]
+    return n
+
+
+def _accept(job: dict, seq, text: str, level: str, findings: list[dict],
+            frame: dict | None, *, repaired: list | None = None,
+            verified: bool = True, secs: float | None = None) -> int:
+    """Write accepted text into the slot. `ok`/`warn` only.
+
+    This is the single writer of `job["translations"]`, so the invariant "a slot
+    holds text that passed QC" cannot be broken by a new call site."""
+    if level == "error":
+        raise ValueError("_accept() refuses error-level text; use _reject()")
+    n = _bump_try(job, seq)
+    _note_attempt(job, seq, level, findings, secs)
+    job["translations"][str(seq)] = {
+        "text": text, "status": level, "findings": findings, "attempts": n,
+        "verified": verified, "chunk_sha": _sha(job["chunks"][seq]["source"]),
+        "text_sha": _sha(text), "frame": frame or _frame(job, seq),
+        "at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+        "attempt_log": list(_trail(job, seq)),
+        **({"repaired": repaired} if repaired else {}),
+    }
+    return n
+
+
+def _migrate(job: dict) -> bool:
+    """Move pre-existing error-level records out of the slots. Idempotent.
+
+    Older jobs kept a refused attempt *inside* `translations` (status "error"),
+    which is how a chunk could simultaneously be "not done" and hold text the
+    export would happily print — one real job ended up with a chunk whose stored
+    translation belonged to the next chunk. Nothing is rewritten here beyond that
+    move: kinds/size/sha/head go to `rejects`, the text is dropped.
+    """
+    changed = False
+    for seq, rec in list((job.get("translations") or {}).items()):
+        if not isinstance(rec, dict) or rec.get("status") != "error":
+            continue
+        text = str(rec.get("text") or "")
+        tries = max(int(rec.get("attempts", 1) or 1), _tries(job, seq))
+        job.setdefault("tries", {})[seq] = tries
+        log = _trail(job, seq)
+        for a in rec.get("attempt_log") or []:
+            if isinstance(a, dict):
+                log.append(a)
+        del log[:-8]
+        rej = job.setdefault("rejects", {}).setdefault(seq, [])
+        rej.append({"at": rec.get("at", ""), "tries": tries,
+                    "kinds": sorted({a.get("kind") for a in rec.get("findings") or []
+                                     if a.get("level") in ("error", "warn")}),
+                    "findings": rec.get("findings") or [],
+                    "chars": len(text), "paras": len(_paragraphs(text)),
+                    "text_sha": _sha(text), "head": text.strip()[:80],
+                    "migrated": True})
+        del rej[:-8]
+        del job["translations"][seq]
+        changed = True
+    return changed
 
 
 def _cursor(job: dict) -> int | None:
-    """Next chunk to work on, in index order: an untranslated chunk, or one
-    still at error level (so failures are retried before moving on). A chunk
-    that failed MAX_ATTEMPTS times is deferred so a job cannot deadlock."""
-    total = len(job["chunks"])
-    for i in range(total):
-        rec = job["translations"].get(str(i))
-        if rec is None:
-            return i
-        if rec.get("status") == "error" and rec.get("attempts", 1) < MAX_ATTEMPTS:
-            return i
+    """Next chunk to work on: in index order, one that has never been accepted,
+    skipping chunks whose tries are spent (deferred) so a job cannot deadlock.
+
+    A rejected delivery leaves no slot behind, so the same chunk simply comes
+    back — retrying is the cursor's job, not a side effect of a broken slot."""
+    for i in range(len(job["chunks"])):
+        if str(i) in job["translations"]:
+            continue
+        if _tries(job, i) >= MAX_ATTEMPTS:
+            continue
+        return i
     return None
 
 
 def _deferred(job: dict) -> list[int]:
-    """Chunks whose retries are spent. Anything merely at error level is still
-    the cursor's business; listing it here too made the same chunk look both
-    'next' and 'deferred' at once."""
-    return [i for i in _submitted(job)
-            if job["translations"][str(i)].get("status") == "error"
-            and job["translations"][str(i)].get("attempts", 1) >= MAX_ATTEMPTS]
+    """Chunks whose tries are spent and that therefore have no text at all."""
+    return [i for i in range(len(job["chunks"]))
+            if str(i) not in job["translations"] and _tries(job, i) >= MAX_ATTEMPTS]
 
 
 def _submitted(job: dict) -> list[int]:
@@ -1462,7 +1571,7 @@ def open_job(title: str, source_text: str = "", source_path: str = "",
         # under this title instead of demanding the file again
         for jf in sorted(_jobs_dir().glob("*.json")):
             try:
-                data = json.loads(jf.read_text(encoding="utf-8"))
+                data = _job_file(jf)
             except (OSError, ValueError):
                 continue
             if data.get("title") == title and _cursor(data) is not None:
@@ -1501,7 +1610,7 @@ def open_job(title: str, source_text: str = "", source_path: str = "",
     fp = _source_fp_text(text)
     for jf in ([] if force else sorted(_jobs_dir().glob("*.json"))):
         try:
-            data = json.loads(jf.read_text(encoding="utf-8"))
+            data = _job_file(jf)
         except (OSError, ValueError):
             continue  # skip corrupt job files instead of failing the whole call
         if _source_fp(data) != fp:
@@ -1598,7 +1707,9 @@ def next_chunk(job_id: str) -> dict:
            "prev_tail": prev_tail,
            "prev_translation_tail": prev_translation_tail,
            "prev_status": prev_status,
-           "open_findings": rec.get("findings", [])}
+           "open_findings": (rec.get("findings")
+                             or ((job.get("rejects") or {}).get(str(idx)) or [{}])[-1]
+                             .get("findings", []))}
     return _seal(out, job)
 
 
@@ -1650,24 +1761,40 @@ def submit_translation(job_id: str, chunk_index: int = -1, text: str = "",
                 "hint": "this text was translated from another chunk; call next_chunk "
                         "again and translate the chunk it returns"}
 
+    prev = job["translations"].get(str(chunk_index)) or {}
+    if prev.get("status") in ("ok", "warn"):
+        # checked before QC on purpose: repairing an accepted slot's text could
+        # record aliases on behalf of a delivery that will not be stored anyway
+        nxt = _cursor(job)
+        return {"ok": True, "ack": True, "accepted": False, "already_accepted": True,
+                "status": prev.get("status"), "chunk_index": chunk_index,
+                "next_index": nxt, "finished": nxt is None,
+                "hint": "this chunk is already accepted; patch_chunk replaces one "
+                        "paragraph — submit_translation never overwrites a slot"}
     paras_src = _paragraphs(job["chunks"][chunk_index]["source"])
     text, findings, repaired = _qc_with_repair(
         job, chunk_index, paras_src, text, _soft_terms(job))
     level = "error" if any(f["level"] == "error" for f in findings) else (
         "warn" if findings else "ok")
-    prev = job["translations"].get(str(chunk_index)) or {}
-    attempts = int(prev.get("attempts", 0)) + 1
-    job["translations"][str(chunk_index)] = {
-        "text": text, "status": level, "findings": findings, "attempts": attempts,
-        "verified": bool(chunk_sha.strip()), "chunk_sha": expected_sha,
-        "text_sha": _sha(text),
-        "frame": frame or _frame(job, chunk_index),
-        "at": time.strftime("%Y-%m-%dT%H:%M:%S"),
-        "attempt_log": _log_attempt(prev, level, findings, None),
-        **({"repaired": repaired} if repaired else {}),
-    }
-    picked = (_learn_names(job, chunk_index, text) if level != "error"
-              else {"learned": [], "confirmed": []})
+    if level == "error":
+        attempts = _reject(job, chunk_index, text, findings, None)
+        _write(job)
+        nxt = _cursor(job)
+        out = {"ok": True, "ack": False, "status": level, "findings": findings,
+               "attempts": attempts, "verified": bool(chunk_sha.strip()),
+               "chunk_index": chunk_index, "chunk_sha": expected_sha,
+               "next_index": nxt, "finished": nxt is None,
+               "note": "refused text was not stored; the slot is still empty"}
+        if attempts >= MAX_ATTEMPTS:
+            out["deferred"] = True
+            out["note"] = (f"chunk {chunk_index} deferred after {attempts} tries; "
+                           f"the queue moved on and the slot stays empty")
+        out.update(_pending_payload(job, nxt))
+        return out
+    attempts = _accept(job, chunk_index, text, level, findings,
+                       frame or _frame(job, chunk_index),
+                       repaired=repaired, verified=bool(chunk_sha.strip()))
+    picked = _learn_names(job, chunk_index, text)
     _write(job)
     nxt = _cursor(job)
     out = {"ok": True, "ack": True, "status": level, "findings": findings,
@@ -1714,24 +1841,27 @@ def submit_frames(job_id: str, frames: list) -> dict:
         if not text or not str(text).strip():
             rejected.append({"seq": seq, "error": "text is empty"})
             continue
+        prev = job["translations"].get(str(seq)) or {}
+        if prev.get("status") in ("ok", "warn"):
+            rejected.append({"seq": seq, "error": "already_accepted",
+                             "status": prev.get("status")})
+            continue
         text, findings, repaired = _qc_with_repair(
             job, seq, _paragraphs(job["chunks"][seq]["source"]), str(text),
             _soft_terms(job))
         level = "error" if any(f["level"] == "error" for f in findings) else (
             "warn" if findings else "ok")
-        prev = job["translations"].get(str(seq)) or {}
-        job["translations"][str(seq)] = {
-            "text": str(text), "status": level, "findings": findings,
-            "attempts": int(prev.get("attempts", 0)) + 1,
-            "verified": True, "chunk_sha": _sha(job["chunks"][seq]["source"]),
-            "text_sha": _sha(str(text)), "frame": header,
-            "at": time.strftime("%Y-%m-%dT%H:%M:%S"),
-        }
-        if level != "error":
-            _learn_names(job, seq, str(text))
+        if level == "error":
+            _reject(job, seq, str(text), findings, None)
+            rejected.append({"seq": seq, "error": "qc", "status": level,
+                             "kinds": [f.get("kind") for f in findings
+                                       if f.get("level") in ("error", "warn")]})
+            continue
+        _accept(job, seq, str(text), level, findings, header, repaired=repaired)
+        _learn_names(job, seq, str(text))
         accepted.append({"seq": seq, "status": level,
                          **({"repaired": repaired} if repaired else {})})
-    if accepted:
+    if accepted or rejected:
         _write(job)
     cursor = _cursor(job)
     out = {"ok": True, "accepted": accepted, "rejected": rejected,
@@ -1756,25 +1886,26 @@ def next_chunks(job_id: str, count: int = 3) -> dict:
         return {"ok": False, "error": f"count must be 1..5, got {count!r}"}
     idxs: list[int] = []
     for i in range(total):
-        rec = job["translations"].get(str(i))
-        if rec is None or (rec.get("status") == "error"
-                           and rec.get("attempts", 1) < MAX_ATTEMPTS):
-            idxs.append(i)
-            if len(idxs) >= count:
-                break
+        if str(i) in job["translations"]:
+            continue
+        if _tries(job, i) >= MAX_ATTEMPTS:
+            continue
+        idxs.append(i)
+        if len(idxs) >= count:
+            break
     if not idxs:
         return {"ok": True, "finished": True, "frames": [],
                 "note": "no chunk left; call export_job"}
     frames = []
     for i in idxs:
-        rec = job["translations"].get(str(i)) or {}
+        last = ((job.get("rejects") or {}).get(str(i)) or [{}])[-1]
         frames.append(_seal({"frame": _frame(job, i),
                              "source": job["chunks"][i]["source"],
                              "para_count": job["chunks"][i]["para_count"],
                              "chars": job["chunks"][i]["chars"],
                              "prev_tail": _tail(job["chunks"][i - 1]["source"]) if i else "",
                              "glossary": job["glossary"],
-                             "open_findings": rec.get("findings", [])}, job))
+                             "open_findings": last.get("findings", [])}, job))
     return {"ok": True, "finished": False, "count": len(frames), "frames": frames,
             "done": len(_submitted(job)), "total": total,
             "note": "translate every frame, then submit_frames(job_id, "
@@ -1811,6 +1942,14 @@ def patch_chunk(job_id: str, seq: int, para_index: int, text: str) -> dict:
         _soft_terms(job))
     level = "error" if any(f["level"] == "error" for f in findings) else (
         "warn" if findings else "ok")
+    if level == "error":
+        # A patch that fails QC would put error-level text back into a slot that
+        # currently holds accepted text — exactly the state the slot rules forbid.
+        # Refuse it and leave the accepted paragraph untouched.
+        return {"ok": False, "error": "patch_rejected", "seq": seq,
+                "para_index": para_index, "status": level, "findings": findings,
+                "hint": "this edit fails QC (paragraph count, residue or glossary); "
+                        "the accepted text was left as it was — try different wording"}
     rec.update({"text": new_text, "status": level, "findings": findings,
                 "text_sha": _sha(new_text), "patched": True,
                 "at": time.strftime("%Y-%m-%dT%H:%M:%S"),
@@ -1840,17 +1979,17 @@ def job_status(job_id: str) -> dict:
     integ = _integrity(job)
     unverified = [i for i in submitted if job["translations"][str(i)].get("verified") is False]
     missing = [i for i in range(total) if str(i) not in job["translations"]]
-    retried = [{"chunk": i, "attempts": job["translations"][str(i)].get("attempts", 1),
-                "kinds": sorted({k for a in job["translations"][str(i)].get("attempt_log") or []
+    retried = [{"chunk": i, "attempts": _tries(job, i),
+                "kinds": sorted({k for a in _trail_read(job, i)
                                  for k in a.get("kinds") or []})}
-               for i in submitted if job["translations"][str(i)].get("attempts", 1) > 1]
-    secs = [a["secs"] for i in submitted
-            for a in (job["translations"][str(i)].get("attempt_log") or [])
+               for i in range(total) if _tries(job, i) > 1]
+    secs = [a["secs"] for i in range(total)
+            for a in _trail_read(job, i)
             if isinstance(a.get("secs"), (int, float))]
     secs.sort()
     return {"ok": True, "title": job["title"], "done": len(submitted), "total": total,
             "missing": missing,
-            "holes": _compact(missing + _deferred(job)),
+            "holes": _compact(sorted(set(missing) | set(_deferred(job)))),
             "qc_flagged": flagged, "deferred": _deferred(job),
             "unverified_chunks": unverified,
             "retried_chunks": retried,
@@ -1860,7 +1999,7 @@ def job_status(job_id: str) -> dict:
                        "total_seconds": round(sum(secs), 1)},
             "integrity": integ,
             "next_index": cursor, "finished": cursor is None,
-            "clean": cursor is None and not flagged and integ["ok"],
+            "clean": cursor is None and not missing and not flagged and integ["ok"],
             "consistency": {"clean": cons["clean"], "drift_terms": cons["drift_terms"],
                             "drift_chunks": cons["drift_chunks"],
                             "pending_chunks": cons["pending_chunks"]}}
@@ -1873,7 +2012,7 @@ def list_jobs() -> dict:
     jobs = []
     for jf in sorted(_jobs_dir().glob("*.json")):
         try:
-            data = json.loads(jf.read_text(encoding="utf-8"))
+            data = _job_file(jf)
         except (OSError, ValueError):
             jobs.append({"file": jf.name, "error": "unreadable job file"})
             continue
@@ -1950,8 +2089,15 @@ def _export(job: dict, out_path: str = "", fmt: str = "md") -> dict:
     missing = [i for i in range(total) if str(i) not in job["translations"]]
     flagged = [i for i in _submitted(job)
                if job["translations"][str(i)].get("status") != "ok"]
-    parts = [job["translations"][str(i)]["text"].strip()
-             for i in range(total) if str(i) in job["translations"]]
+    parts, blocked = [], []
+    for i in range(total):
+        rec = job["translations"].get(str(i))
+        if not rec:
+            continue
+        if rec.get("status") == "error":     # belt and braces; _migrate removes these
+            blocked.append(i)
+            continue
+        parts.append(rec["text"].strip())
     body = "\n\n".join(parts)
     cons = _consistency(job)
     integ = _integrity(job)
@@ -1959,12 +2105,13 @@ def _export(job: dict, out_path: str = "", fmt: str = "md") -> dict:
                   if job["translations"][str(i)].get("verified") is False]
     repaired_total = sum(len(job["translations"][str(i)].get("repaired") or [])
                          for i in _submitted(job))
-    holes = _compact(missing + _deferred(job))
+    holes = _compact(sorted(set(missing) | set(_deferred(job))))
     if fmt == "md":
         body = f"# {job['title']}\n\n> exported {time.strftime('%Y-%m-%d %H:%M:%S')}; " \
                f"{len(parts)}/{total} chunks" + \
                (f"; holes {holes}" if holes else "") + \
                (f"; qc flagged {_compact(flagged)}" if flagged else "") + \
+               (f"; refused text withheld in {_compact(blocked)}" if blocked else "") + \
                (f"; unverified {_compact(unverified)}" if unverified else "") + \
                (f"; payload/chain errors {_compact(integ['payload_checksum_mismatch'] + integ['chain_broken'])}"
                 if not integ["ok"] else "") + \
@@ -1979,7 +2126,8 @@ def _export(job: dict, out_path: str = "", fmt: str = "md") -> dict:
     receipt = {"ok": True, "path": str(out), "exported": len(parts),
                "message": f"成品已导出：{out}（{fmt}，{len(parts)}/{total} 块）",
                "missing": missing, "flagged": flagged, "unverified": unverified,
-               "holes": holes, "integrity": integ, "consistency": cons}
+               "blocked": blocked, "holes": holes, "integrity": integ,
+               "consistency": cons}
     if fmt == "md":                      # teach the series once, not twice
         promo = _promote_learned(job)
         if promo["promoted"]:
@@ -2006,7 +2154,7 @@ def _prune_superseded(job: dict) -> list[str]:
     candidates = list(_discard_dir().glob("*.json")) + list(_jobs_dir().glob("*.bak-*"))
     for p in candidates:
         try:
-            data = json.loads(p.read_text(encoding="utf-8"))
+            data = _job_file(p)
         except (OSError, ValueError):
             continue
         if not isinstance(data, dict) or not data.get("chunks"):
@@ -2049,7 +2197,7 @@ def _all_jobs() -> list[dict]:
     out = []
     for jf in _jobs_dir().glob("*.json"):
         try:
-            data = json.loads(jf.read_text(encoding="utf-8"))
+            data = _job_file(jf)
             out.append((str(data.get("created", "")), jf.stat().st_mtime, data))
         except (OSError, ValueError):
             continue
@@ -2113,7 +2261,7 @@ def _unfinished_jobs() -> list[dict]:
     out = []
     for jf in _jobs_dir().glob("*.json"):
         try:
-            data = json.loads(jf.read_text(encoding="utf-8"))
+            data = _job_file(jf)
             mtime = jf.stat().st_mtime
         except (OSError, ValueError):
             continue
@@ -2143,7 +2291,7 @@ def _job_by_ticket(ticket: str) -> tuple[dict | None, dict | None]:
     sig = re.split(r"[.\-:]", raw)[-1].lower()
     for jf in sorted(_jobs_dir().glob("*.json")):
         try:
-            data = json.loads(jf.read_text(encoding="utf-8"))
+            data = _job_file(jf)
         except (OSError, ValueError):
             continue
         if not 0 <= seq < len(data.get("chunks", [])):
@@ -2208,6 +2356,47 @@ def _normalize_translation(text: str, para_count: int) -> str:
     return t.strip()
 
 
+def _shingles(text: str, n: int = 6) -> set[str]:
+    """Character n-grams of the text with whitespace removed."""
+    t = re.sub(r"\s+", "", str(text or ""))
+    return {t[i:i + n] for i in range(len(t) - n + 1)}
+
+
+def _wrong_span(job: dict, seq, text: str, floor: int = 150,
+                ratio: float = 0.5) -> dict | None:
+    """Catch a delivery whose text belongs to another chunk.
+
+    `deliver` validates the ticket, not the meaning of the text, so a model that
+    translated the wrong stretch of the book still gets a well-formed slot — that
+    is how a real job's chunk 3 ended up holding chunk 4's span. What the server
+    can check without understanding the text: a translation of *this* chunk shares
+    almost nothing verbatim with its neighbours, while a re-submitted neighbour
+    shares most of it. Short chunks are exempt — below ~150 chars the ratio is
+    noise, and a legitimate refrain could trip it.
+    """
+    mine = _shingles(text) if len(text) >= floor else set()
+    if not mine:
+        return None
+    for other, rec in (job.get("translations") or {}).items():
+        if other == str(seq):
+            continue
+        theirs_text = rec.get("text") or ""
+        # cheap size gate first: a re-submitted neighbour is roughly this size,
+        # and every chunk of another size is skipped without building n-grams
+        if not 0.5 <= len(theirs_text) / max(len(text), 1) <= 2.0:
+            continue
+        theirs = _shingles(theirs_text)
+        if len(theirs) < 50:
+            continue
+        shared = len(mine & theirs) / len(mine)
+        if shared >= ratio:
+            return {"level": "error", "kind": "wrong_span",
+                    "detail": (f"{shared:.0%} 的正文与第 {other} 块重复，"
+                               f"这一块大概是照着第 {other} 块原文译的"),
+                    "chunk": int(other), "ratio": round(shared, 2)}
+    return None
+
+
 def _fix_hint(findings: list[dict], para_count: int) -> list[str]:
     """Turn QC findings into instructions, so rework is mechanical."""
     hints = []
@@ -2219,8 +2408,10 @@ def _fix_hint(findings: list[dict], para_count: int) -> list[str]:
             hints.append(f["detail"] + f" —— 重交时严格 {para_count} 段，段间空一行")
         elif kind == "glossary_miss":
             where = f.get("para_index") or []
-            hints.append(f'第 {where} 段里把 {f.get("term")!r} 译成 {f.get("expected")!r}：'
-                         f'用 patch_chunk(job_id, seq, para_index, 该段新译文)')
+            hints.append(f'第 {where} 段里把 {f.get("term")!r} 译成 {f.get("expected")!r}，'
+                         f'整块重交一次（被拒的译文没有落盘，patch 无从下手）')
+        elif kind == "wrong_span":
+            hints.append(f.get("detail", "") + " —— 重交时请译 ticket 里这一块的 source")
         else:
             hints.append(f.get("detail") or str(kind))
     return hints
@@ -2286,8 +2477,9 @@ def pull_chunk(job_id: str = "") -> dict:
         return out
     chunk = job["chunks"][idx]
     rec = job["translations"].get(str(idx)) or {}
+    last_reject = ((job.get("rejects") or {}).get(str(idx)) or [{}])[-1]
     missing = [i for i in range(total) if str(i) not in job["translations"]]
-    holes = _compact(missing + _deferred(job))
+    holes = _compact(sorted(set(missing) | set(_deferred(job))))
     last_at = max((r.get("at", "") for r in job["translations"].values()), default="")
 
     # diagnostic only: a chunk pulled twice within 10 min usually means a second
@@ -2308,8 +2500,12 @@ def pull_chunk(job_id: str = "") -> dict:
            "prev_tail": _tail(job["chunks"][idx - 1]["source"]) if idx else "",
            "progress": f"{done}/{total}", "done": done, "total": total,
            "holes": holes, "last_submit": last_at,
-           "retry": rec.get("attempts", 0),
-           "findings": rec.get("findings", []),
+           "retry": _tries(job, idx),
+           "findings": last_reject.get("kinds", []),
+           **({"last_reject": {k: last_reject[k] for k in
+                               ("at", "tries", "chars", "paras", "head")
+                               if k in last_reject}}
+              if last_reject else {}),
            "next": f"把 source 译成 {job['target_lang']}，然后 "
                    f"deliver(ticket={_ticket(job, idx)}, text=译文)"}
     out.update(_glossary_view(job, chunk["source"]))
@@ -2375,6 +2571,20 @@ def deliver(job_id: str = "", ticket: str = "", text: str = "") -> dict:
         return terr
     total = len(job["chunks"])
     chunk = job["chunks"][seq]
+    prev = job["translations"].get(str(seq)) or {}
+    if prev.get("status") in ("ok", "warn"):
+        # An accepted slot is final for deliver. Overwriting it is exactly how a
+        # real book's chunk 3 ended up holding a translation of chunk 4: one good
+        # delivery, then a retry on the same ticket replaced it with the wrong
+        # span, and the retry that followed made it worse again.
+        out = {"ok": True, "accepted": False, "already_accepted": True,
+               "status": prev.get("status"), "seq": seq,
+               "progress": f"{len(_submitted(job))}/{total}",
+               "message": (f"chunk {seq} 已于 {prev.get('at', '')} 接收，deliver 不再改写它；"
+                           "只改某一段请用 patch_chunk(job_id, seq, para_index, text)。"
+                           "下面是该翻的下一块。")}
+        out.update(_next_prompt(job))
+        return out
     norm = _normalize_translation(text, chunk["para_count"])
     if not norm:
         return {"ok": False, "error": "text is empty", "ticket": ticket,
@@ -2382,48 +2592,39 @@ def deliver(job_id: str = "", ticket: str = "", text: str = "") -> dict:
     src_paras = _paragraphs(chunk["source"])
     norm, findings, repaired = _qc_with_repair(job, seq, src_paras, norm,
                                                _soft_terms(job))
+    span = _wrong_span(job, seq, norm)
+    if span:
+        findings = list(findings) + [span]
     level = "error" if any(f["level"] == "error" for f in findings) else (
         "warn" if findings else "ok")
-    prev = job["translations"].get(str(seq)) or {}
-    if level != "error" and prev.get("status") in ("ok", "warn") \
-            and prev.get("text") == norm:
-        dup = {"ok": True, "accepted": True, "duplicate": True, "status": level,
-               "progress": f"{len(_submitted(job))}/{total}"}
-        dup.update(_next_prompt(job))
-        return dup
-    attempts = int(prev.get("attempts", 0)) + 1
     pull = (job.get("pulls") or {}).get(str(seq)) or {}
     secs = round(time.time() - pull["ts"], 1) if pull.get("ts") else None
     job["since_pause"] = int(job.get("since_pause", 0)) + 1
-    job["translations"][str(seq)] = {
-        "text": norm, "status": level, "findings": findings, "attempts": attempts,
-        "verified": True, "chunk_sha": _sha(chunk["source"]), "text_sha": _sha(norm),
-        "frame": _frame(job, seq),
-        "at": time.strftime("%Y-%m-%dT%H:%M:%S"),
-        "attempt_log": _log_attempt(prev, level, findings, secs),
-        **({"repaired": repaired} if repaired else {}),
-    }
-    picked = (_learn_names(job, seq, norm) if level != "error"
-              else {"learned": [], "confirmed": []})
-    _write(job)
 
     if level == "error":
+        attempts = _reject(job, seq, norm, findings, secs)
+        _write(job)
         hints = _fix_hint(findings, chunk["para_count"])
         out = {"ok": True, "accepted": False, "status": level,
                "findings": findings, "attempts": attempts, "ticket": ticket,
                "progress": f"{len(_submitted(job))}/{total}",
                "fix": hints,
-               "next": "按 fix 改一句就 patch_chunk，或者改完用同一张票再 deliver"}
+               "note": "这段没被存下，槽位仍是空的；按 fix 改好后用同一张票再 deliver 一次",
+               "next": "改完用同一张票再 deliver；已接收的块不会被这次尝试改写"}
         if attempts >= MAX_ATTEMPTS:
             nxt = _cursor(job)
             out["deferred"] = True
             out["note"] = (f"chunk {seq} deferred after {attempts} tries; the queue "
-                           f"moved on")
+                           f"moved on and the slot stays empty")
             out["ticket"], out["source"], out["para_count"] = (
                 (_ticket(job, nxt), job["chunks"][nxt]["source"],
                  job["chunks"][nxt]["para_count"]) if nxt is not None else (None, "", 0))
         return out
 
+    attempts = _accept(job, seq, norm, level, findings, _frame(job, seq),
+                       repaired=repaired, verified=True, secs=secs)
+    picked = _learn_names(job, seq, norm)
+    _write(job)
     nxt = _cursor(job)
     out = {"ok": True, "accepted": True, "status": level,
            "progress": f"{len(_submitted(job))}/{total}"}
@@ -2473,16 +2674,16 @@ def deliver(job_id: str = "", ticket: str = "", text: str = "") -> dict:
 @mcp.tool()
 @_serialized("job_id")
 def retry_deferred(job_id: str = "", seqs: list | None = None) -> dict:
-    """Put deferred chunks (failed MAX_ATTEMPTS times, queue had moved on) back in
-    the queue — the repair tool after an interruption. `seqs` omitted means all.
-    Also clears `pulls` bookkeeping so the chunk looks fresh again."""
+    """Put deferred chunks (tries spent, queue had moved on) back in the queue —
+    the repair tool after an interruption. `seqs` omitted means all. Resets the
+    attempt counter and clears `pulls` bookkeeping so the chunk looks fresh."""
     if job_id.strip():
         job, err = _job(job_id)
     else:
         cands = []
         for p in _jobs_dir().glob("*.json"):
             try:
-                data = json.loads(p.read_text(encoding="utf-8"))
+                data = _job_file(p)
             except (OSError, ValueError):
                 continue
             if _deferred(data):
@@ -2500,17 +2701,19 @@ def retry_deferred(job_id: str = "", seqs: list | None = None) -> dict:
     targets = [i for i in _deferred(job)
                if seqs is None or i in {int(s) for s in seqs if str(s).isdigit()}]
     for i in targets:
+        job.setdefault("tries", {})[str(i)] = 0
+        (job.get("pulls") or {}).pop(str(i), None)
         rec = job["translations"].get(str(i))
-        if rec:
+        if rec:                       # legacy shape, kept for older files only
             rec["attempts"] = 0
             rec["requeued"] = time.strftime("%Y-%m-%dT%H:%M:%S")
-        (job.get("pulls") or {}).pop(str(i), None)
     if targets:
         _write(job)
     out = {"ok": True, "requeued": targets,
            "progress": f"{len(_submitted(job))}/{len(job['chunks'])}",
-           "holes": _compact([i for i in range(len(job["chunks"]))
-                             if str(i) not in job["translations"]] + _deferred(job))}
+           "holes": _compact(sorted({i for i in range(len(job["chunks"]))
+                                     if str(i) not in job["translations"]}
+                                    | set(_deferred(job))))}
     out.update(_next_prompt(job))
     return out
 
@@ -2551,9 +2754,13 @@ def rechunk(job_id: str, from_seq: int, chunk_chars: int = 10000) -> dict:
     dropped = sorted(int(k) for k in job["translations"] if int(k) >= from_seq)
     for k in [str(i) for i in dropped]:
         job["translations"].pop(k, None)
-    pulls = job.get("pulls") or {}
-    for k in [k for k in pulls if str(k).isdigit() and int(k) >= from_seq]:
-        pulls.pop(k, None)
+    # chunk numbering shifts with the re-cut, so any per-index bookkeeping past
+    # from_seq (attempt counters, trails, refused heads) would attach itself to
+    # the wrong chunk and could even defer a chunk that was never tried.
+    for key in ("pulls", "tries", "trail", "rejects"):
+        book = job.get(key) or {}
+        for k in [k for k in book if str(k).isdigit() and int(k) >= from_seq]:
+            book.pop(k, None)
     job["chunks"] = rebuilt
     job["chunk_chars"] = chunk_chars
     _write(job)

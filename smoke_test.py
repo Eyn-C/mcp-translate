@@ -247,10 +247,10 @@ def main():
                                        "text": "一名守卫在冰冷的河边石阶上睡着了。"})
     assert s13a["status"] in ("ok", "warn"), s13a
     st13 = tool("job_status", {"job_id": j13["job_id"]})
-    assert st13["deferred"] == [0] and st13["missing"] == [], st13
+    assert st13["deferred"] == [0] and st13["missing"] == [0], st13
     assert st13["finished"] is True and st13["clean"] is False, st13
     n13 = tool("next_chunk", {"job_id": j13["job_id"]})
-    assert n13["finished"] is True and n13["qc_flagged"] == [0], n13
+    assert n13["finished"] is True and n13["qc_flagged"] == [], n13
     print("PASS R13 deferral after 3 failed attempts:", st13["deferred"])
 
     # R14: a glossary term present in the translation raises no finding
@@ -350,14 +350,18 @@ def main():
     assert j22["chunks_total"] == 3, j22
     ok22 = tool("submit_translation", {"job_id": j22["job_id"], "chunk_index": 0,
                                        "text": "阿伦推开那扇旧城门，朝东望去，路一直延伸到磨坊以外更远的地方。"})
-    bad22 = tool("submit_translation", {"job_id": j22["job_id"], "chunk_index": 1,
-                                        "text": "阿龙在河边一直等到天光散尽，也没有离开。"})
+    ok22b = tool("submit_translation", {"job_id": j22["job_id"], "chunk_index": 1,
+                                        "text": "随后阿伦在河边等了很久，看着最后的天光在水面上熄灭。"})
+    assert ok22["status"] in ("ok", "warn") and ok22b["status"] in ("ok", "warn"), (ok22, ok22b)
+    bad22 = tool("submit_translation", {"job_id": j22["job_id"], "chunk_index": 2,
+                                        "text": "阿龙在黄昏前就离开了城门。"})
     assert bad22["status"] == "error", bad22
     cons22 = tool("check_consistency", {"job_id": j22["job_id"]})
-    d22 = {d["term"]: d for d in cons22["drift"]}
-    assert cons22["clean"] is False and d22["Arrons"]["chunks"] == [1], cons22
+    # the refused rendering never reached the text, so there is nothing to drift:
+    # a wrong name is now stopped at the door instead of being stored and flagged
+    assert cons22["clean"] is True and cons22["drift"] == [], cons22
     assert cons22["pending_chunks"] == [2], cons22
-    print("PASS R22 drift detected:", d22["Arrons"]["chunks"])
+    print("PASS R22 a refused rendering never lands in the text")
 
     # R23: a term added after submission flags the chunks that predate it
     tool("add_glossary", {"job_id": j22["job_id"], "pairs": {"Arrons": "阿伦纳斯"}})
@@ -539,9 +543,13 @@ def main():
     miss36 = [f for f in s36["findings"] if f["kind"] == "glossary_miss"]
     assert miss36 and miss36[0]["para_index"] == [0], s36["findings"]
     assert miss36[0]["expected"] == "亚伦", miss36[0]
-    fix36 = tool("patch_chunk", {"job_id": j36["job_id"], "seq": 0, "para_index": 0,
-                                 "text": "太阳升起前，亚伦独自走完了整条山脊。"})
+    # a refused delivery stores nothing, so the repair is "same frame, fixed text"
+    assert s36["status"] == "error", s36
+    assert tool("job_status", {"job_id": j36["job_id"]})["done"] == 0, "refused text must not be stored"
+    fix36 = raw("submit_translation", {"job_id": j36["job_id"], "frame": c36["frame"],
+                                       "text": "太阳升起前，亚伦独自走完了整条山脊。"})
     assert fix36["status"] == "ok", fix36
+    assert tool("job_status", {"job_id": j36["job_id"]})["done"] == 1, fix36
     print("PASS R36 glossary miss locates paragraph:", miss36[0]["para_index"])
 
     # --- program-driven loop: pull_chunk -> translate -> deliver(ticket, text) ---
@@ -1208,9 +1216,11 @@ def main():
     assert "repaired" not in d76, d76
     saved76 = json.loads((Path(TMP) / "state" / "jobs" / f"{j76['job_id']}.json")
                          .read_text(encoding="utf-8"))
-    rec76 = saved76["translations"]["0"]
-    assert rec76["status"] == "error" and "repaired" not in rec76, rec76
-    assert "米娜莉" in rec76["text"], rec76     # untouched: no 米拉莉 in the record
+    # nothing lands in the slot; the refused attempt is kept only as a head+sha
+    assert "0" not in saved76["translations"], saved76["translations"]
+    rej76 = saved76["rejects"]["0"][-1]
+    assert "米娜莉" in rej76["head"] and "米拉" not in rej76["head"], rej76
+    assert "repaired" not in saved76, saved76
     print("PASS R76 a longer name shields the alias inside it")
 
     # R77: the inverse — a candidate that merely contains another agreed rendering
@@ -1251,6 +1261,98 @@ def main():
     kinds79 = {f["kind"] for f in d79["findings"]}
     assert "glossary_miss" in kinds79, d79
     print("PASS R79 a longer name never stands in for a shorter one")
+
+    # R80: a refused delivery leaves no slot behind, so the same chunk is simply
+    # handed out again instead of being "half submitted"
+    j80 = tool("open_job", {"title": "slot-empty", "chunk_chars": 4000,
+                            "source_text": "The Wall stood for three hundred years.\n\n"
+                                           "A guard slept beside the gate.",
+                            "glossary": {"the Wall": "城墙"}})
+    p80 = tool("pull_chunk", {"job_id": j80["job_id"]})
+    d80 = tool("deliver", {"ticket": p80["ticket"], "text": "墙。"})
+    assert d80["accepted"] is False and d80["attempts"] == 1, d80
+    st80 = tool("job_status", {"job_id": j80["job_id"]})
+    assert st80["done"] == 0 and st80["next_index"] == 0, st80     # nothing stored
+    assert st80["deferred"] == [] and st80["holes"] == "0", st80
+    n80 = tool("next_chunk", {"job_id": j80["job_id"]})
+    kinds80 = {f["kind"] for f in n80["open_findings"]}
+    assert kinds80 >= {"glossary_miss"}, n80                       # what to fix, kept
+    d80b = tool("deliver", {"ticket": p80["ticket"],
+                            "text": "城墙矗立了三百年。\n\n一名守卫睡在城门边。"})
+    assert d80b["accepted"] is True, d80b
+    print("PASS R80 a refused attempt never occupies the slot")
+
+    # R81: once accepted, deliver refuses to overwrite the slot — the failure that
+    # made a real book's chunk 3 hold a translation of chunk 4
+    j81 = tool("open_job", {"title": "slot-final", "chunk_chars": 4000,
+                            "source_text": "The Wall stood for three hundred years, and nobody "
+                                           "knew who had built it.\n\n"
+                                           "A guard slept beside the gate.",
+                            "glossary": {"the Wall": "城墙"}})
+    p81 = tool("pull_chunk", {"job_id": j81["job_id"]})
+    d81 = tool("deliver", {"ticket": p81["ticket"],
+                           "text": "城墙矗立了三百年，没人知道是谁建的。\n\n一名守卫睡在城门边。"})
+    assert d81["accepted"] is True, d81
+    d81b = tool("deliver", {"ticket": p81["ticket"], "text": "这是一段完全不同的文字。"})
+    assert d81b["already_accepted"] is True and d81b["accepted"] is False, d81b
+    st81 = tool("job_status", {"job_id": j81["job_id"]})
+    assert st81["done"] == 1 and st81["qc_flagged"] == [], st81
+    md81 = tool("export_job", {"job_id": j81["job_id"], "fmt": "txt"})
+    body81 = open(md81["path"], encoding="utf-8").read()
+    assert "完全不同的文字" not in body81 and "城墙矗立了三百年" in body81, body81
+    print("PASS R81 an accepted slot is never overwritten")
+
+    # R82: an old-style job whose slot still holds an error-level record is
+    # migrated on load: the refused text disappears, the chunk becomes a hole
+    j82 = tool("open_job", {"title": "legacy-error", "chunk_chars": 4000,
+                            "source_text": "The Wall stood for three hundred years."})
+    path82 = os.path.join(TMP, "state", "jobs", f"{j82['job_id']}.json")
+    raw82 = json.load(open(path82, encoding="utf-8"))
+    raw82["translations"]["0"] = {"text": "错位的旧译文", "status": "error",
+                                  "findings": [{"level": "error", "kind": "para_mismatch",
+                                                "detail": "legacy"}],
+                                  "attempts": 3, "at": "2026-01-01T00:00:00"}
+    json.dump(raw82, open(path82, "w", encoding="utf-8"), ensure_ascii=False)
+    st82 = tool("job_status", {"job_id": j82["job_id"]})
+    assert st82["done"] == 0 and st82["deferred"] == [0], st82
+    md82 = tool("export_job", {"job_id": j82["job_id"], "fmt": "txt"})
+    body82 = open(md82["path"], encoding="utf-8").read()
+    assert "错位的旧译文" not in body82, body82
+    print("PASS R82 legacy error text is migrated out of the slot")
+
+    # R83: a delivery that is really the previous chunk's span is refused on the
+    # spot — the server cannot read the text, but it can see it repeats chunk 0
+    sa83 = ("The ferry left the pier before the fog lifted, carrying four passengers and a dog "
+            "that nobody claimed, and the harbour bell counted the hours behind them. The water "
+            "kept its own silence all the way out, and the pier lights dimmed one by one until "
+            "only the lamp above the ticket office was left. Nobody on board spoke of the "
+            "crossing ahead, and nobody asked how long it would take.")
+    sb83 = ("Halfway across, the engine coughed twice and then went quiet for good, leaving only "
+            "the water and the slow rocking of the hull. The four passengers looked at one "
+            "another and said nothing at all. The dog walked to the bow and stood there with its "
+            "ears back, and grey nothing lay ahead of them and no land behind. Somewhere a rope "
+            "creaked against the rail, and the fog closed over the last of the light.")
+    ta83 = ("雾还没散，渡船就离开了码头，船上载着四名乘客和一条没人认领的狗，身后的港钟一下一下"
+            "地数着时辰。水面一路都很安静，码头的灯一盏接一盏地熄了，最后只剩售票处上面那一盏"
+            "还亮着。船上没有人提起前面那段航程，也没有人问这一趟要走多久。狗趴在两只木箱中间，"
+            "一直望着海天相接处那道灰线，尾巴一动不动。船长没有回头，只是把手放在舵轮上，慢慢"
+            "把船头对准看不见的对岸。")
+    tb83 = ("走到半途，引擎咳了两声，然后彻底安静下来，只剩下水面和船身缓慢的摇晃。四名乘客"
+            "互相看了看，谁也没有开口。狗走到船头站着，耳朵向后贴着，前面是一片灰色的空茫，"
+            "身后也没有陆地。某处有绳索在栏杆上吱吱作响，雾气渐渐合拢，把最后一点天光也收了"
+            "进去。没有人知道发动机还能不能再响起来，也没有人提议掉头回去。")
+    j83 = tool("open_job", {"title": "wrong-span", "chunk_chars": 700,
+                            "source_text": sa83 + "\n\n" + sb83})
+    assert j83["chunks_total"] == 2, j83
+    p83 = tool("pull_chunk", {"job_id": j83["job_id"]})
+    d83 = tool("deliver", {"ticket": p83["ticket"], "text": ta83})
+    assert d83["accepted"] is True, d83
+    d83b = tool("deliver", {"ticket": d83["ticket"], "text": ta83})   # chunk 1's slot
+    assert d83b["accepted"] is False, d83b
+    assert "wrong_span" in {f["kind"] for f in d83b["findings"]}, d83b
+    d83c = tool("deliver", {"ticket": d83["ticket"], "text": tb83})
+    assert d83c["accepted"] is True, d83c
+    print("PASS R83 a wrong-span delivery is refused at the door")
 
     proc.terminate()
 
