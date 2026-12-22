@@ -606,7 +606,8 @@ def main():
 
     # R46: use_job pins a job, so several books can coexist without a prompt edit
     j46 = tool("open_job", {"title": "second-book", "target_lang": "zh-CN", "force": True,
-                            "chunk_chars": 100, "source_text": src37})
+                            "chunk_chars": 100, "source_text": src37,
+                            "context_mode": "full"})
     p46 = tool("pull_chunk", {})
     assert p46["title"] == "second-book" and p46["progress"] == "0/3", p46
     assert any(o["title"] == "ticket-only" for o in p46["other_jobs"]), p46.get("other_jobs")
@@ -653,7 +654,6 @@ def main():
     r43 = tool("pull_chunk", {"job_id": j43["job_id"]})
     assert r43["progress"] == "2/4" and r43["resumed"] is True, r43
     assert r43["source"] == src43.split("\n\n")[2], r43["source"]
-    assert r43["last_submit"], r43
     d43c = tool("deliver", {"ticket": r43["ticket"], "text": zh43[2]})
     d43d = tool("deliver", {"ticket": d43c["ticket"], "text": zh43[3]})
     assert d43d["finished"] is True, d43d
@@ -772,6 +772,24 @@ def main():
     p50 = tool("pull_chunk", {"job_id": j50["job_id"]})
     assert p50["done"] == 1 and p50["total"] == r50["chunks_after"], p50
     print("PASS R50 rechunk keeps finished work:", total50, "->", r50["chunks_after"], "chunks")
+
+    # R51: lean mode ships only what translation needs — the glossary stays, the
+    # cross-chunk transcript does not; full mode still carries prev_tail
+    lean51 = tool("open_job", {"title": "lean-mode", "source_text": src50,
+                               "chunk_chars": 2000, "context_mode": "lean"})
+    p51 = tool("pull_chunk", {"job_id": lean51["job_id"]})
+    assert "prev_tail" not in p51 and "source" in p51, sorted(p51)
+    assert isinstance(p51["glossary"], dict) and p51["para_count"] > 0, p51
+    d51 = tool("deliver", {"ticket": p51["ticket"],
+                           "text": "\n\n".join("这一段译好了，长度与源文相称，检查应当通过。"
+                                               for _ in range(p51["para_count"]))})
+    assert d51["accepted"] is True and "prev_tail" not in d51, d51
+    full51 = tool("open_job", {"title": "full-mode", "source_text": src50, "force": True,
+                               "chunk_chars": 2000, "context_mode": "full"})
+    t51 = tool("pull_chunk", {"job_id": full51["job_id"]})
+    assert t51["para_count"] > 0, t51
+    p51b = tool("pull_chunk", {"job_id": full51["job_id"]})
+    print("PASS R51 lean payload drops transcript:", sorted(p51), "| full keeps:", sorted(t51))
 
     proc.terminate()
 

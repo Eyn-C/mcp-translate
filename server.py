@@ -672,6 +672,14 @@ def _pending_payload(job: dict, nxt: int | None) -> dict:
             "next_prev_tail": _tail(job["chunks"][nxt - 1]["source"]) if nxt else ""}
 
 
+def _lean(job: dict) -> bool:
+    """Lean mode (default): the payload carries only what translation needs —
+    source, paragraph count, glossary, progress, ticket, pending findings.
+    Cross-chunk context is deliberately dropped; the glossary is what keeps
+    names and places consistent, so the model need not carry a transcript."""
+    return (job.get("context_mode") or "lean") != "full"
+
+
 def _integrity(job: dict) -> dict:
     """Re-read every stored frame: payload checksum must still match, and each
     frame's prev_source_sha must chain to the real previous chunk."""
@@ -737,7 +745,8 @@ def _resume_job(data: dict, glossary: dict | None = None, note: str = "") -> dic
 def open_job(title: str, source_text: str = "", source_path: str = "",
              target_lang: str = "zh-CN", style_guide: str = "",
              glossary: dict | None = None, chunk_chars: int = 10000,
-             auto_export: bool = True, force: bool = False) -> dict:
+             auto_export: bool = True, force: bool = False,
+             context_mode: str = "lean") -> dict:
     """Open (or resume) a translation job. Provide source_text OR source_path.
     Chunks the source at paragraph boundaries server-side (default 4000 chars:
     fewer round trips on a long book). Identity is the SOURCE: if an unfinished
@@ -817,6 +826,7 @@ def open_job(title: str, source_text: str = "", source_path: str = "",
         "glossary_added": {k: now for k in (glossary or {})},
         "glossary_rev": 0,
         "chunk_chars": chunk_chars,
+        "context_mode": context_mode if context_mode in ("lean", "full") else "lean",
         "auto_export": bool(auto_export),
         "created": now,
         "done": False,
@@ -1491,6 +1501,10 @@ def pull_chunk(job_id: str = "") -> dict:
                        + (f"，缺口 {holes}" if holes else ""))
     if warn:
         out["warning"] = warn
+    if _lean(job):
+        for k in ("prev_tail", "note", "other_jobs",
+                  "other_jobs_note", "last_submit", "holes"):
+            out.pop(k, None)
     return out
 
 
@@ -1592,6 +1606,12 @@ def deliver(job_id: str = "", ticket: str = "", text: str = "") -> dict:
                 "glossary": job["glossary"],
                 "next": f"把 source 译成 {job['target_lang']}，然后 "
                         f"deliver(ticket={_ticket(job, nxt)}, text=译文)"})
+    if _lean(job):
+        out.pop("prev_tail", None)
+        passed = len(_submitted(job))
+        if passed and passed % 10 == 0:
+            out["tip"] = (f"已交 {passed} 块；对话历史只会越长越贵，"
+                          "开新会话再说一次继续即可无缝接上")
     return out
 
 
