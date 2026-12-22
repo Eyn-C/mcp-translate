@@ -21,6 +21,7 @@ R12 target_lang=en 时长度比按方向放宽
 """
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -539,6 +540,51 @@ def main():
                                  "text": "太阳升起前，亚伦独自走完了整条山脊。"})
     assert fix36["status"] == "ok", fix36
     print("PASS R36 glossary miss locates paragraph:", miss36[0]["para_index"])
+
+    # --- program-driven loop: pull_chunk -> translate -> deliver(ticket, text) ---
+    src37 = ("The ferry left the pier before the fog lifted, carrying four passengers "
+             "and a dog that nobody claimed.\n\n"
+             "Halfway across, the engine coughed twice and then went quiet for good, "
+             "leaving only the water.\n\n"
+             "Nobody spoke; the dog walked to the bow and looked at the grey nothing "
+             "ahead of them.")
+    j37 = tool("open_job", {"title": "ticket-loop", "target_lang": "zh-CN",
+                            "chunk_chars": 100, "source_text": src37})
+    assert j37["chunks_total"] == 3, j37
+
+    # R37: one pull -> one deliver -> the server hands the next chunk, no bookkeeping
+    p37 = tool("pull_chunk", {"job_id": j37["job_id"]})
+    assert p37["para_count"] == 1 and p37["progress"] == "0/3", p37
+    assert re.fullmatch(r"t000\.[0-9a-f]{10}", p37["ticket"]), p37["ticket"]
+    d37 = tool("deliver", {"job_id": j37["job_id"], "ticket": p37["ticket"],
+                           "text": "雾还没散，渡船就离了码头，船上四个乘客和一条没人认领的狗。"})
+    assert d37["accepted"] is True and d37["progress"] == "1/3", d37
+    assert d37["ticket"] != p37["ticket"] and d37["source"] == src37.split("\n\n")[1], d37
+    print("PASS R37 pull/deliver advances the queue:", d37["progress"])
+
+    # R38: a hand-edited ticket is refused, and the reply still carries a usable one
+    bad38 = raw("deliver", {"job_id": j37["job_id"], "ticket": "t001.deadbeef00",
+                            "text": "半路上，引擎咳了两声，然后彻底安静了。"})
+    assert bad38["ok"] is False and bad38["error"] in ("stale_ticket", "bad_ticket"), bad38
+    assert bad38["ticket"] == d37["ticket"], bad38
+    print("PASS R38 tampered ticket refused:", bad38["error"])
+
+    # R39: refused payload comes back as instructions, not as a new chunk
+    bad39 = tool("deliver", {"job_id": j37["job_id"], "ticket": d37["ticket"],
+                             "text": "半路上引擎停了。\n\n只剩水声。"})
+    assert bad39["accepted"] is False and bad39["fix"], bad39
+    assert bad39["ticket"] == d37["ticket"] and "source" not in bad39, bad39
+    good39 = tool("deliver", {"job_id": j37["job_id"], "ticket": d37["ticket"],
+                              "text": "半路上，引擎咳了两声，然后彻底安静下来，只剩水声。"})
+    assert good39["accepted"] is True and good39["status"] == "ok", good39
+    print("PASS R39 refusal carries fix hints:", bad39["fix"][0][:24])
+
+    # R40: finishing auto-exports, so the client never calls export_job
+    d40 = tool("deliver", {"job_id": j37["job_id"], "ticket": good39["ticket"],
+                           "text": "没人说话；那条狗走到船头，望着前方灰蒙蒙的一片。"})
+    assert d40["finished"] is True and d40["progress"] == "3/3", d40
+    assert Path(d40["export"]["path"]).exists(), d40.get("export")
+    print("PASS R40 finish auto-exports:", Path(d40["export"]["path"]).name)
 
     proc.terminate()
     print("SMOKE PASS")

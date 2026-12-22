@@ -19,9 +19,13 @@
 
 | 工具 | 作用 |
 | --- | --- |
-| `open_job` | 开一个翻译 job：服务端按段落边界切块（默认 `chunk_chars=4000`），并返回**挖掘出的人名/地名候选**，便于在第 0 块之前就把术语表填好；同名**未完成** job 自动续用并合并新传入的术语表，已完成的不复用 |
-| `next_chunk` | 取当前待翻块（原文 + 段落数 + 目标语言 + `chunk_sha` 指纹 + 原文开头 + 术语表 + 前文滚动摘要 + 上一块原文尾部/译文尾部/状态 + 延后块列表 + 上次未过的 findings） |
-| `submit_translation` | 提交单帧译文。`chunk_index=-1` 表示“当前待翻块”；把 `next_chunk` 给的整个 `frame` 传回来，`job_id`、`seq`、`source_sha`、`prev_source_sha` 会在**写入前**全部校验（`wrong_job` / `wrong_slot` / `broken_chain`），译文不可能落到别的块槽位。服务端跑确定性 QC，并以 `text_sha` 校验和入库 |
+| `pull_chunk` | **推荐入口（程序驱动）**。服务端决定下一块是哪个，只回：`ticket`（不透明票据）、原文、段落数、上一块原文尾部、术语表、进度 `12/51`。模型不需要记索引、sha、job 状态 |
+| `deliver` | **推荐入口（程序驱动）**。交回这张票的译文。服务端做机械清洗（去 `译文：` 前缀、统一换行、单换行改空行）→ QC → 决定下一步：通过就返回**下一张票 + 它的原文**；不通过就返回 `accepted:false` 和 `fix` 指令，票继续有效。最后一块通过时自动导出，客户端不用调 `export_job` |
+| `patch_chunk` | 只改一块里的某一段（`seq`、`para_index`）。单点返工不再重写整块 |
+| `open_job` | 开一个翻译 job：服务端按段落边界切块（默认 `chunk_chars=4000`），并返回**挖掘出的人名/地名候选**，便于在第 0 块之前就把术语表填好；同名**未完成** job 自动续用并合并新传入的术语表，已完成的不复用；`auto_export=True` 时最后一块通过即自动落盘 |
+| `next_chunk` | 取当前待翻块（原文 + 段落数 + 目标语言 + `chunk_sha` 指纹 + 原文开头 + 术语表 + 前文滚动摘要 + 上一块原文尾部/译文尾部/状态 + 延后块列表 + 上次未过的 findings）。手动挡，兼容旧提示词 |
+| `next_chunks` | 一次取 ≤5 块（各带 `frame` 与原文），配 `submit_frames` 做批处理，51 块的书 17 轮跑完 |
+| `submit_translation` | 提交单帧译文。`chunk_index=-1` 表示“当前待翻块”；把 `next_chunk` 给的整个 `frame` 传回来，`job_id`、`seq`、`source_sha`、`prev_source_sha` 会在**写入前**全部校验（`wrong_job` / `wrong_slot` / `broken_chain`），译文不可能落到别的块槽位。服务端跑确定性 QC，并以 `text_sha` 校验和入库；回执直接带下一块原文（`next_source`） |
 | `submit_frames` | 批量提交多帧（允许乱序），每帧单独 ACK/NACK，坏帧不影响好帧 |
 | `job_status` | 进度、缺失块、逐块 QC 状态、deferred 块、未验证块、一致性摘要 |
 | `list_jobs` | 列出所有 job（id/标题/进度），新会话不必记得 job_id |
@@ -120,27 +124,41 @@ pip install -e .        # 或：uv sync / pip install "mcp>=1.2.0"
 }
 ```
 
-## 翻译助手提示词（贴进 agent system prompt）
+## 程序驱动循环（推荐）
+
+聊天助手型客户端没有自主循环，让它自己记索引、拼帧头，注意力一散就错位。所以把机械活全部收进服务端：
 
 ```
-你是分段翻译助手。工作流：
-1. open_job(title, source_text 或 source_path, target_lang, glossary 可选)
-2. 先把 name_candidates 里反复出现的名字用 add_glossary 补进术语表，再开始翻第 0 块
-3. 循环：next_chunk(job_id) → 不要猜索引，也不要复用上一轮的帧：
-   只翻译返回的那一块（段落数必须等于 para_count，段间用空行；译成 target_lang；
-   遵守 glossary、summary 与 prev_tail 的衔接）
-   → submit_translation(job_id, frame=<next_chunk 给的 frame>, text=译文)
-   （想一次交多块：submit_frames(job_id, frames=[{frame, text}, ...])）
-4. submit_translation 返回 error 级 findings 时，按 findings 修改后重提交同一块
-5. 导出前跑一次 check_consistency，把 drift_chunks 里的块重提交
-6. next_chunk 返回 finished 后调用 export_job 出成品
-每轮只处理一块，不要整篇连翻。
+模型：pull_chunk(job_id)                      ← 程序决定翻哪块，给一张票
+模型：翻译这一块（只做翻译）
+模型：deliver(job_id, ticket, 译文)            ← 程序清洗 + QC + 决定下一步
+         ├─ accepted:true  → 回执里已经是下一张票 + 它的原文，直接接着翻
+         ├─ accepted:false → 回执 `fix` 说清哪段哪词不对，票仍有效；patch_chunk 改那一段
+         └─ finished:true  → 成品已自动落盘，回执带 export.path
+```
+
+模型要记住的东西只有两样：`job_id` 和“把 `ticket` 原样抄回来”。索引、校验和、链、重试计数、延后、导出全部由程序算。
+
+## 翻译助手提示词（贴进 system prompt）
+
+```
+你只做翻译，其余都交给程序。
+
+循环：
+1. pull_chunk(job_id) → 拿到 ticket 和一块原文
+2. 翻译它：段落数必须等于 para_count，段间空一行，术语按 glossary，开头接着 prev_tail
+3. deliver(job_id, ticket, 译文)
+   - accepted:true → 原文已换成下一块，回到第 2 步
+   - accepted:false → 按 fix 改：个别段的问题用 patch_chunk(job_id, seq, para_index, 该段新译文)，否则用同一张票重交
+   - finished:true → 结束了，成品程序已导出
+
+规则：ticket 原样复制，不要改；回复只写一行进度（如 `12/51`）；不复述原文、不贴译文、不解释、不写脚本。
 ```
 
 ## 开发
 
 ```bash
-python smoke_test.py   # 端到端：stdio 握手 + 主流程 + 31 条回归（R1–R31）
+python smoke_test.py   # 端到端：stdio 握手 + 主流程 + 36 条回归（R1–R40）
 ```
 
 文件：`server.py`（MCP server）、`smoke_test.py`、`pyproject.toml`、`LICENSE`、`readme.md`（英文）。

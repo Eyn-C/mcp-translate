@@ -599,7 +599,8 @@ def _integrity(job: dict) -> dict:
 @mcp.tool()
 def open_job(title: str, source_text: str = "", source_path: str = "",
              target_lang: str = "zh-CN", style_guide: str = "",
-             glossary: dict | None = None, chunk_chars: int = 4000) -> dict:
+             glossary: dict | None = None, chunk_chars: int = 4000,
+             auto_export: bool = True) -> dict:
     """Open (or resume) a translation job. Provide source_text OR source_path.
     Chunks the source at paragraph boundaries server-side (default 4000 chars:
     fewer round trips on a long book). A finished job is never resumed: the same
@@ -659,6 +660,7 @@ def open_job(title: str, source_text: str = "", source_path: str = "",
         "glossary_added": {k: now for k in (glossary or {})},
         "glossary_rev": 0,
         "chunk_chars": chunk_chars,
+        "auto_export": bool(auto_export),
         "created": now,
         "done": False,
         "chunks": [{"index": i, "source": "\n\n".join(paras),
@@ -672,7 +674,7 @@ def open_job(title: str, source_text: str = "", source_path: str = "",
     return {"ok": True, "job_id": job["id"], "resumed": False,
             "chunks_total": len(chunks), "next_index": 0,
             "name_candidates": job["name_candidates"],
-            "note": "loop: next_chunk -> translate -> submit_translation; "
+            "note": "loop: pull_chunk -> translate -> deliver(ticket, text); "
                     "put the recurring names into glossary before chunk 0"}
 
 
@@ -1012,6 +1014,10 @@ def export_job(job_id: str, out_path: str = "", fmt: str = "md") -> dict:
     job, err = _job(job_id)
     if err:
         return err
+    return _export(job, out_path=out_path, fmt=fmt)
+
+
+def _export(job: dict, out_path: str = "", fmt: str = "md") -> dict:
     if fmt not in ("md", "txt"):
         return {"ok": False, "error": f"fmt must be 'md' or 'txt', got {fmt!r}"}
     total = len(job["chunks"])
@@ -1042,6 +1048,179 @@ def export_job(job_id: str, out_path: str = "", fmt: str = "md") -> dict:
     return {"ok": True, "path": str(out), "exported": len(parts),
             "missing": missing, "flagged": flagged, "unverified": unverified,
             "holes": holes, "integrity": integ, "consistency": cons}
+
+
+def _salt(job: dict) -> str:
+    """Deterministic per-job salt for tickets: survives restarts, needs no state."""
+    return str(job.get("ticket_salt") or (str(job.get("id")) + str(job.get("created", ""))))
+
+
+def _ticket(job: dict, seq: int) -> str:
+    """Opaque claim ticket for one chunk. The caller only ever copies it back,
+    so a chat client cannot mis-type job/seq/sha and land text in a wrong slot."""
+    src = str(job["chunks"][seq]["source"])
+    sig = hashlib.sha256(
+        f"{job['id']}|{seq}|{_sha(src)}|{_salt(job)}".encode()).hexdigest()[:10]
+    return f"t{seq:03d}.{sig}"
+
+
+def _parse_ticket(job: dict, ticket: str) -> tuple[int | None, dict | None]:
+    raw = str(ticket or "").strip()
+    m = re.fullmatch(r"[tT]?(\d{1,6})\s*[.\-:]\s*([0-9a-fA-F]{10})", raw)
+    total = len(job["chunks"])
+    pending = _cursor(job)
+    if not m:
+        return None, {"ok": False, "error": "bad_ticket",
+                      "detail": f"cannot read ticket {ticket!r}",
+                      "ticket": _ticket(job, pending) if pending is not None else None,
+                      "hint": "copy the `ticket` field from the last pull_chunk / deliver "
+                              "reply verbatim; do not edit it"}
+    seq, sig = int(m.group(1)), m.group(2).lower()
+    if not 0 <= seq < total:
+        return None, {"ok": False, "error": "bad_ticket",
+                      "detail": f"ticket seq {seq} outside 0..{total - 1}"}
+    expect = _ticket(job, seq)
+    if sig != expect.split(".")[1]:
+        return None, {"ok": False, "error": "stale_ticket",
+                      "detail": f"ticket {raw} does not match chunk {seq}",
+                      "ticket": _ticket(job, pending) if pending is not None else None,
+                      "expected_ticket": expect,
+                      "hint": "use the ticket from the reply you are answering"}
+    return seq, None
+
+
+def _normalize_translation(text: str, para_count: int) -> str:
+    """Mechanical cleanup the model should not have to think about."""
+    t = str(text or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+    t = re.sub(r"^[\[（(]?\s*(译文|翻译|中文|translation)\s*[\]）)]?\s*[:：]\s*",
+               "", t, flags=re.I)
+    t = re.sub(r"\n{3,}", "\n\n", t)
+    if "\n\n" not in t and "\n" in t:
+        alts = [p.strip() for p in t.split("\n") if p.strip()]
+        if len(alts) == para_count:      # a single newline between paragraphs
+            t = "\n\n".join(alts)
+    return t.strip()
+
+
+def _fix_hint(findings: list[dict], para_count: int) -> list[str]:
+    """Turn QC findings into instructions, so rework is mechanical."""
+    hints = []
+    for f in findings:
+        if f.get("level") != "error":
+            continue
+        kind = f.get("kind")
+        if kind == "para_mismatch":
+            hints.append(f["detail"] + f" —— 重交时严格 {para_count} 段，段间空一行")
+        elif kind == "glossary_miss":
+            where = f.get("para_index") or []
+            hints.append(f'第 {where} 段里把 {f.get("term")!r} 译成 {f.get("expected")!r}：'
+                         f'用 patch_chunk(job_id, seq, para_index, 该段新译文)')
+        else:
+            hints.append(f.get("detail") or str(kind))
+    return hints
+
+
+@mcp.tool()
+def pull_chunk(job_id: str) -> dict:
+    """Program-driven loop, step 1. The server decides which chunk is next and
+    hands back one chunk plus an opaque `ticket`. Translate it, then call
+    deliver(job_id, ticket, text): one tool call per chunk, nothing to remember."""
+    job, err = _job(job_id)
+    if err:
+        return err
+    idx = _cursor(job)
+    total = len(job["chunks"])
+    done = len(_submitted(job))
+    if idx is None:
+        flagged = [i for i in _submitted(job)
+                   if job["translations"][str(i)].get("status") != "ok"]
+        out = {"ok": True, "finished": True, "progress": f"{done}/{total}",
+               "qc_flagged": flagged}
+        if job.get("auto_export", True):
+            out["export"] = _export(job)
+        return out
+    chunk = job["chunks"][idx]
+    rec = job["translations"].get(str(idx)) or {}
+    return {"ok": True, "ticket": _ticket(job, idx),
+            "source": chunk["source"], "para_count": chunk["para_count"],
+            "prev_tail": _tail(job["chunks"][idx - 1]["source"]) if idx else "",
+            "glossary": job["glossary"],
+            "progress": f"{done}/{total}",
+            "retry": rec.get("attempts", 0),
+            "findings": rec.get("findings", []),
+            "note": "translate this chunk, then deliver(job_id, ticket, text)"}
+
+
+@mcp.tool()
+def deliver(job_id: str, ticket: str, text: str = "") -> dict:
+    """Program-driven loop, step 2. Hand back the translation of the ticketed
+    chunk. The server cleans formatting, runs QC and decides what happens next:
+    accepted -> returns the next ticket + its source (keep looping);
+    refused -> returns `fix` instructions and the same ticket (fix one paragraph
+    with patch_chunk, or deliver again). Nothing to track on your side."""
+    job, err = _job(job_id)
+    if err:
+        return err
+    seq, terr = _parse_ticket(job, ticket)
+    if terr:
+        return terr
+    total = len(job["chunks"])
+    chunk = job["chunks"][seq]
+    norm = _normalize_translation(text, chunk["para_count"])
+    if not norm:
+        return {"ok": False, "error": "text is empty", "ticket": ticket,
+                "hint": "send the translation itself, not a description of it"}
+    src_paras = _paragraphs(chunk["source"])
+    findings = _qc(src_paras, norm, job["glossary"], job["target_lang"])
+    level = "error" if any(f["level"] == "error" for f in findings) else (
+        "warn" if findings else "ok")
+    prev = job["translations"].get(str(seq)) or {}
+    if level != "error" and prev.get("status") in ("ok", "warn") \
+            and prev.get("text") == norm:
+        return {"ok": True, "accepted": True, "duplicate": True, "status": level,
+                "progress": f"{len(_submitted(job))}/{total}",
+                "note": "already stored; pull_chunk for the next one"}
+    attempts = int(prev.get("attempts", 0)) + 1
+    job["translations"][str(seq)] = {
+        "text": norm, "status": level, "findings": findings, "attempts": attempts,
+        "verified": True, "chunk_sha": _sha(chunk["source"]), "text_sha": _sha(norm),
+        "frame": _frame(job, seq),
+        "at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+    }
+    _write(job)
+
+    if level == "error":
+        out = {"ok": True, "accepted": False, "status": level,
+               "findings": findings, "attempts": attempts, "ticket": ticket,
+               "progress": f"{len(_submitted(job))}/{total}",
+               "fix": _fix_hint(findings, chunk["para_count"]),
+               "note": "stored but refused: fix per `fix`, then patch_chunk or "
+                       "deliver the same ticket again"}
+        if attempts >= MAX_ATTEMPTS:
+            nxt = _cursor(job)
+            out["deferred"] = True
+            out["note"] = (f"chunk {seq} deferred after {attempts} tries; the queue "
+                           f"moved on")
+            out["ticket"], out["source"], out["para_count"] = (
+                (_ticket(job, nxt), job["chunks"][nxt]["source"],
+                 job["chunks"][nxt]["para_count"]) if nxt is not None else (None, "", 0))
+        return out
+
+    nxt = _cursor(job)
+    out = {"ok": True, "accepted": True, "status": level,
+           "progress": f"{len(_submitted(job))}/{total}"}
+    if findings:
+        out["findings"] = findings
+    if nxt is None:
+        out["finished"] = True
+        if job.get("auto_export", True):
+            out["export"] = _export(job)
+        return out
+    out.update({"ticket": _ticket(job, nxt), "source": job["chunks"][nxt]["source"],
+                "para_count": job["chunks"][nxt]["para_count"],
+                "prev_tail": _tail(job["chunks"][nxt - 1]["source"]) if nxt else "",
+                "glossary": job["glossary"]})
+    return out
 
 
 @mcp.tool()
