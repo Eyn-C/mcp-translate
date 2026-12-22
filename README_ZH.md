@@ -1,45 +1,76 @@
 # mcp-translate
 
+English | [中文](README_ZH.md)
+
 分段翻译状态机 MCP server。针对"超长文本翻译越翻越差"的问题：把状态从对话上下文里搬出来，模型每轮只看一块。
+
+不绑定语言方向：源语言自动识别书写系统，目标语言用 `target_lang` 指定（`zh-CN`、`en`、`ja`、`ko`、`ru`、`ar`、`fr`、`th`…），中英、日英、中日、俄英、阿法之间都走同一套流程。
 
 ## 为什么是这个形态
 
 长会话翻译会退化：上下文被历史译文稀释、模型模仿最近的文本模式、压缩/截断丢掉风格约束。本 server 的设计：
 
 - **状态服务端化**：切块、术语表、滚动摘要、一致性校验、进度全部由 server 确定性执行（正则 + 段落统计，不花模型 tokens）。
-- **上下文恒定**：模型每轮只拿到「一块原文 + 术语表 + 前文摘要」，对话再长也不膨胀。
-- **跨会话续翻**：job 状态落盘 JSON，新会话凭 job_id（或 list_jobs 类操作）恢复，治"新会话失忆"。
+- **上下文恒定**：模型每轮只拿到「一块原文 + 目标语言 + 术语表 + 前文摘要」，对话再长也不膨胀。
+- **跨会话续翻**：job 状态落盘 JSON，新会话凭 `job_id` 或 `list_jobs` 恢复，治"新会话失忆"。
 - **零 LLM 配置**：server 不碰任何模型 endpoint；代理（如 Cherry Studio 里的模型）自己就是翻译引擎。
 
 ## 工具
 
 | 工具 | 作用 |
 | --- | --- |
-| `open_job` | 开一个翻译 job：服务端按段落边界切块；同名未完成 job 自动续用 |
-| `next_chunk` | 取当前待翻块（原文 + 段落数 + 术语表 + 前文滚动摘要） |
+| `open_job` | 开一个翻译 job：服务端按段落边界切块；同名**未完成** job 自动续用，已完成的不复用、会开新 job |
+| `next_chunk` | 取当前待翻块（原文 + 段落数 + 目标语言 + 术语表 + 前文滚动摘要 + 上次未过的 findings） |
 | `submit_translation` | 提交某块译文；服务端跑确定性 QC 后入库、推进指针 |
-| `job_status` | 进度与逐块 QC 状态 |
-| `export_job` | 导出成品（md/txt） |
+| `job_status` | 进度、缺失块、逐块 QC 状态、deferred 块 |
+| `list_jobs` | 列出所有 job（id/标题/进度），新会话不必记得 job_id |
+| `export_job` | 导出成品（md/txt），并报告缺失块与 QC 未过块 |
 | `add_glossary` | 中途补术语 |
+
+所有工具在 job 不存在时返回 `{"ok": false, "error": "job not found: ..."}`，不会抛异常。
 
 ## 确定性 QC（submit_translation 时执行）
 
-- 段落数与源文不一致 → error
-- 空段落 → error
-- 未翻译残留（拉丁字符多、CJK 占比低）→ warn
-- 长度比异常 → warn
-- 术语表命中但译文缺失 → error
+| 检查 | 级别 | 说明 |
+| --- | --- | --- |
+| `para_mismatch` | error | 段落数与源文不一致（段间用空行分隔） |
+| `para_separator` | warn | 段间只用了单换行，不影响放行 |
+| `extra_blank_line` | warn | 译文里有多余空段 |
+| `suspect_untranslated` | warn | 译文里落在目标书写系统之外的字符过多（漏翻/回吐原文） |
+| `glossary_miss` | error | 术语表命中源文但译文缺该译法；拉丁术语按词边界匹配，`AI` 不会误命中 `MAIL` |
+| `length_ratio` | warn | 非空白字符长度比越界，阈值按「源书写系统 → 目标书写系统」取 |
 
-有 error 就按 findings 改完重提交同一块；warn 放行但记录在案。
+QC 只看书写系统，不看具体语种，所以任意方向都成立：
+
+| 方向 | 非空白字符比窗口 |
+| --- | --- |
+| 拉丁/西里尔/阿拉伯 → 中日韩 | 0.20 – 0.80（译入 CJK 显著变短） |
+| 中日韩 → 拉丁 | 1.40 – 4.50（译出 CJK 显著变长） |
+| 中日韩 → 中日韩 | 0.50 – 1.80 |
+| 同书写系统（如 en→de、ru→uk） | 0.60 – 1.80（拉丁）/ 0.50 – 1.80（其他） |
+| 未登记的语言代码 | 0.20 – 3.00（宽松兜底） |
+
+支持的语言代码见 `server.py` 里的 `_LANG_SCRIPTS`（zh/yue/ja/ko、en/fr/de/es/pt/it/nl/pl/tr/vi/id…、ru/uk/bg、ar/fa/ur、he、el、th、hi/mr/ne）。要加新语言，往这张表补一行即可。
+
+error 级 findings 会让该块留在队首，按 findings 改完重提交同一块即可。同一块连续 3 次仍为 error 时会被 deferred（让位给后续块，避免死锁），`job_status` 的 `deferred` 字段会列出它，随时可重提交重试。
+
+`job_status.finished` 表示队列已空；`clean` 表示队列已空且没有任何 QC 未过块。
 
 ## 存储
 
-`%LOCALAPPDATA%\mcp-translate\jobs\` 下每 job 一个 JSON（故意用纯 JSON，便于直接打开调试）。
-根目录可用环境变量 `MCP_TRANSLATE_HOME` 覆盖。
+`%LOCALAPPDATA%\mcp-translate\jobs\` 下每 job 一个 JSON（故意用纯 JSON，便于直接打开调试）；导出默认落在 `%LOCALAPPDATA%\mcp-translate\exports\`。根目录可用环境变量 `MCP_TRANSLATE_HOME` 覆盖。
+
+## 安装
+
+需要 Python 3.10+ 和 MCP Python SDK（`mcp` 1.x 与 2.x 都兼容）。
+
+```bash
+pip install -e .        # 或：uv sync / pip install "mcp>=1.2.0"
+```
+
+不装包也可以，直接用 `python server.py` 起 stdio server（需自行装好 `mcp`）。
 
 ## 接入 Cherry Studio
-
-MCP 配置示例：
 
 ```json
 {
@@ -49,7 +80,7 @@ MCP 配置示例：
       "args": ["G:\\Cherry Studio\\aiWorkspace\\mcp-translate\\server.py"],
       "env": {},
       "disabled": false,
-      "autoApprove": ["open_job", "next_chunk", "job_status"]
+      "autoApprove": ["open_job", "next_chunk", "job_status", "list_jobs"]
     }
   }
 }
@@ -60,8 +91,9 @@ MCP 配置示例：
 ```
 你是分段翻译助手。工作流：
 1. open_job(title, source_text 或 source_path, target_lang, glossary 可选)
-2. 循环：next_chunk(job_id) → 只翻译返回的那一块（段落数必须等于 para_count；
-   遵守 glossary 与 prev_summary）→ submit_translation(job_id, chunk_index, 译文)
+2. 循环：next_chunk(job_id) → 只翻译返回的那一块（段落数必须等于 para_count，
+   段间用空行；译成返回的 target_lang；遵守 glossary 与 summary）
+   → submit_translation(job_id, chunk_index, 译文)
 3. submit_translation 返回 error 级 findings 时，按 findings 修改后重提交同一块
 4. next_chunk 返回 finished 后调用 export_job 出成品
 每轮只处理一块，不要整篇连翻。
@@ -69,13 +101,17 @@ MCP 配置示例：
 
 ## 开发
 
-```
-python smoke_test.py   # 端到端冒烟：stdio 握手 + open/next/submit/续翻/export
+```bash
+python smoke_test.py   # 端到端：stdio 握手 + 主流程 + 18 条回归（R1–R18）
 ```
 
-文件：`server.py`（MCP server）、`smoke_test.py`、`README.md`。
+文件：`server.py`（MCP server）、`smoke_test.py`、`pyproject.toml`、`LICENSE`、`README.md`（英文）。
+
+## 安全边界
+
+`source_path` / `export_job(out_path)` 接受任意本机路径，读写均在当前用户权限内、无沙箱。这份 server 面向本机自用，不要直接暴露给不受信任的客户端。
 
 ## Roadmap
 
-- fork 到 GitHub 维护自己的副本
 - 术语表导入（tmx）、XLIFF 导出、译后一致性 lint
+- 可选的并发 job 锁

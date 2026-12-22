@@ -1,0 +1,28 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "mcp-translate"
+version = "0.2.0"
+description = "Chunked translation state machine for MCP clients: server-side chunking, glossary, rolling summary, deterministic QC, resumable jobs."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [{ name = "Eyn-C" }]
+keywords = ["mcp", "model-context-protocol", "translation", "long-text", "state-machine"]
+classifiers = [
+  "Programming Language :: Python :: 3",
+  "License :: OSI Approved :: MIT License",
+  "Topic :: Text Processing :: Linguistic",
+]
+dependencies = ["mcp>=1.2.0"]
+
+[project.urls]
+Homepage = "https://github.com/Eyn-C/mcp-translate"
+
+[project.scripts]
+mcp-translate = "server:main"
+
+[tool.hatch.build.targets.wheel]
+only-include = ["server.py"]
