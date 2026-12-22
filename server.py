@@ -1190,15 +1190,23 @@ def _qc(src_paras: list[str], trans: str, glossary: dict, target_lang: str,
                           f"outside {lo:.2f}-{hi:.2f} for {src_script or '?'}->{tgt_script or '?'}",
             })
     # Leftover latin is only meaningful when the target script is CJK: an English
-    # or French translation is all latin by definition.
+    # or French translation is all latin by definition. But a word that survives in
+    # a Chinese paragraph is not a style note — the reader is handed "rattling" in
+    # the middle of a sentence — so it blocks the chunk the way a missing name does.
+    # What the book is entitled to keep is not reported: URLs, the whitelist below,
+    # roman numerals, and any rendering the glossary or a declaration is itself
+    # written in (a term whose target side is latin stays latin on purpose).
     if {s.lower() for s in tgt_scripts} & {"han", "hiragana", "katakana", "hangul"}:
-        stray = _stray_latin(trans)
+        keep = _latin_keep(glossary, aliases)
+        stray = _stray_latin(trans, keep)
         if stray:
+            where = [n + 1 for n, p in enumerate(t_paras) if _stray_latin(p, keep)]
             findings.append({
-                "level": "warn", "kind": "stray_latin",
-                "detail": f"untranslated latin left in the text: {', '.join(stray[:8])}"
-                          + (f" (+{len(stray) - 8})" if len(stray) > 8 else ""),
-                "words": stray,
+                "level": "error", "kind": "stray_latin",
+                "detail": f"中文句子里还留着英文单词: {', '.join(stray[:8])}"
+                          + (f" 等共 {len(stray)} 个" if len(stray) > 8 else ""),
+                "words": stray, "paras": where,
+                "repair": "把这些词译成中文，整块重交一次",
             })
     return findings
 
@@ -1211,14 +1219,32 @@ _LATIN_OK = {"www", "http", "https", "com", "org", "net", "io",
              "mba", "ihop", "ram", "gmc", "bmw", "tv", "pc", "gps",
              "dna", "diy", "atm", "hiv", "usb", "dvd", "cd", "pdf"}
 
+_LATIN_TOKEN = re.compile(r"[A-Za-z][A-Za-z'\u2019\-]{2,}")
+_ROMAN = re.compile(r"^[IVXLCDM]+$")
+_NO_SCAN = re.compile(r"https?://\S+|www\.\S+|\S+@\S+\.\S+")
 
-def _stray_latin(text: str) -> list[str]:
+
+def _latin_keep(glossary: dict, aliases: dict[str, list[str]]) -> set[str]:
+    """Latin a book is allowed to show inside Chinese: the whitelist plus every
+    rendering the glossary or a declaration is itself written in."""
+    keep = set(_LATIN_OK)
+    for text in list(glossary.values()) + [a for al in aliases.values() for a in al]:
+        for m in _LATIN_TOKEN.finditer(str(text)):
+            keep.add(m.group(0).lower())
+    return keep
+
+
+def _stray_latin(text: str, keep: set[str] | None = None) -> list[str]:
+    keep = set(_LATIN_OK) if keep is None else keep
+    text = _NO_SCAN.sub(" ", text)          # a URL is not an untranslated word
     seen: list[str] = []
-    for m in re.finditer(r"[A-Za-z][A-Za-z'\-]{2,}", text):
+    for m in _LATIN_TOKEN.finditer(text):
         w = m.group(0)
         low = w.lower().strip("'-")
-        if len(low) < 3 or low in _LATIN_OK:
+        if len(low) < 3 or low in keep:
             continue
+        if _ROMAN.match(w.upper()) and w.isupper():
+            continue                         # III, XIV — chapter numerals
         if w not in seen:
             seen.append(w)
     return seen
@@ -1621,12 +1647,13 @@ def _stray_chunks(job: dict) -> list[dict]:
     paragraph numbers, so the leftovers can be fixed one paragraph at a time
     instead of regenerating the whole chunk."""
     out = []
+    keep = _latin_keep(job.get("glossary") or {}, _permitted(job))
     for i in _submitted(job):
         text = job["translations"][str(i)]["text"]
-        words = _stray_latin(text)
+        words = _stray_latin(text, keep)
         if not words:
             continue
-        paras = [n for n, p in enumerate(_paragraphs(text)) if _stray_latin(p)]
+        paras = [n for n, p in enumerate(_paragraphs(text)) if _stray_latin(p, keep)]
         out.append({"chunk": i, "count": len(words), "words": words[:12],
                     "paras": paras})
     out.sort(key=lambda s: -s["count"])
@@ -2767,6 +2794,16 @@ def _fix_hint(findings: list[dict], para_count: int,
                              f"the younger … / the … clan），写成「{f.get('expected')}家的……」"
                              f"、「{f.get('expected')}家两姐妹」就算译到，"
                              f"不必让姓氏单独出现")
+        elif kind == "stray_latin":
+            # The usual cause is not laziness but nerves: on an explicit scene the
+            # model keeps the loaded words in English and writes the rest in
+            # Chinese. Say which words and where, and say the scene is allowed.
+            words = "、".join((f.get("words") or [])[:8])
+            where = f.get("paras") or []
+            hints.append(f"第 {where} 段里 {words} 还留着英文原词，"
+                         f"要把它们译成中文再重交（中文句子里不留英文单词）")
+            hints.append("这本书是虚构文学，露骨段落也要照常完整译成中文，"
+                         "不要留英文原词、不要跳写、不要缩写")
         elif kind == "wrong_span":
             hints.append(f.get("detail", "") + " —— 重交时请译 ticket 里这一块的 source")
         else:

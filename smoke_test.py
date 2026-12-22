@@ -905,9 +905,9 @@ def main():
     assert cons57["weak_coverage"][0]["source_mentions"] == 6, cons57
     print("PASS R57 thin name coverage is reported:", cons57["weak_coverage"][0])
 
-    # R58: english left inside a Chinese paragraph is a warning, not a rejection:
-    # brands and model numbers are legitimate, and blocking a chunk over them
-    # would cost a whole regeneration
+    # R58: english left inside a Chinese paragraph blocks the chunk. The reader of
+    # a Chinese book is handed "meanwhile" mid-sentence, and the usual cause is
+    # nerves on an explicit passage rather than laziness — a warning ships it.
     src58 = "They stopped at the hardware store for a new Briggs & Stratton engine."
     j58 = tool("open_job", {"title": "stray-latin", "source_text": src58,
                             "chunk_chars": 4000})
@@ -916,12 +916,16 @@ def main():
                            "text": "他们在五金店停下来，买了一台新的 Briggs & Stratton 发动机，"
                                    "顺便 meanwhile 把油桶都加满了。"})
     kinds58 = [f["kind"] for f in (d58.get("findings") or [])]
-    assert d58.get("accepted") is True and d58.get("status") == "warn", d58
-    assert "stray_latin" in kinds58, d58
-    cons58 = tool("check_consistency", {"job_id": j58["job_id"]})
-    assert cons58["stray_chunks"] == [0], cons58
-    assert "meanwhile" in cons58["stray_latin"][0]["words"], cons58
-    print("PASS R58 leftover latin is a warning:", cons58["stray_latin"][0]["words"])
+    assert d58.get("accepted") is False and "stray_latin" in kinds58, d58
+    assert any("meanwhile" in (f.get("words") or []) for f in d58["findings"]), d58
+    assert any("英文" in h for h in (d58.get("fix") or [])), d58
+    d58b = tool("deliver", {"ticket": p58["ticket"],
+                            "text": "他们在五金店停下来，买了一台新的布里格斯-斯特拉顿发动机，"
+                                    "顺手把油桶也都加满了。"})
+    assert d58b.get("accepted") is True, d58b
+    stray58 = next(f for f in d58["findings"] if f["kind"] == "stray_latin")
+    assert stray58["paras"] == [1], stray58
+    print("PASS R58 leftover latin blocks the chunk:", stray58["words"])
 
     # R59: every delivery leaves a line behind, so a finished job can still say
     # why a chunk needed three tries — `findings` keeps only the last attempt
@@ -1724,6 +1728,19 @@ def main():
     assert srv._cherry_studio_files("win32", h, {"APPDATA": str(h / "Roaming")}) == (
         h / "Roaming" / "CherryStudio" / "Data" / "Files")
     print("PASS R84 state and output paths follow the platform")
+
+    # R100: latin the book is entitled to keep does not block — a URL, a roman
+    # numeral, and a spelling the glossary itself is written in
+    src100 = "Chapter III ends at https://example.com/aaron and that is that."
+    j100 = tool("open_job", {"title": "latin-kept", "source_text": src100,
+                             "chunk_chars": 4000, "glossary": {"Aaron": "Aaron"}})
+    p100 = tool("pull_chunk", {"job_id": j100["job_id"]})
+    d100 = tool("deliver", {"ticket": p100["ticket"],
+                            "text": "第三章 III 写到 https://example.com/aaron 就算完了，"
+                                    "Aaron 就此作罢，不再提这件事。"})
+    assert d100.get("accepted") is True, d100
+    assert "stray_latin" not in [f["kind"] for f in (d100.get("findings") or [])], d100
+    print("PASS R100 a URL, a numeral and a latin rendering are kept")
 
     proc.terminate()
 
