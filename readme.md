@@ -46,17 +46,18 @@ Every tool answers `{"ok": false, "error": "job not found: ..."}` for an unknown
 - **Resumes pick up renames.** `_resume_job` re-applies the global table on every resume, so editing the file does not mean reopening the book.
 - **No volume gets to disagree.** `add_glossary` refuses a rendering that differs from the global one and returns the one in force; to change it for the whole series, `remember_glossary(overrides={...})`.
 - **People, places, proper nouns only.** Brands and models (`Ford`, `Taurus`, `Massey-Ferguson`) as error-level terms cost a full ~10K-character chunk rewrite over one missing word; keep those at job level as a soft habit.
-- Editing the JSON by hand works too: it is re-read per request, no restart reasoning required.
+
+**Nobody fills this table in.** The server reads names off the translations: a Chinese rendering repeats exactly as often as the Latin original, so from the first delivered chunk it can pair `Marlow` with 马洛 and record it (see below). When a book finishes exporting, `_promote_learned` folds the names that held up into `glossary.json` — the receipt lists them under `glossary_promoted` — and the next volume inherits them at `open_job`. Terms that clash with an existing entry, or drifted inside the book, are not promoted; those wait for `remember_glossary(overrides={...})`. Promotion can never overwrite an agreed rendering.
 
 ## Keeping names consistent in a long novel
 
-Four mechanisms, all server-side:
+Five mechanisms, all server-side:
 
-1. **Name mining at `open_job`** — capitalised tokens and two-word phrases (latin sources) or surname-anchored 2/3-character strings (han sources), filtered by frequency, a stoplist and "must also appear mid-sentence", returned as `name_candidates` with `count`, `first_chunk` and `in_glossary`. Feed the recurring ones into `glossary` before translating chunk 0, so the first occurrence is not a guess.
-2. **Boundary continuity in `next_chunk`** — `prev_tail` (last 200 chars of the previous chunk's source), `prev_translation_tail` (last 200 chars of its translation) and `prev_status`. Pronouns and elided subjects at a chunk start keep their antecedent.
-3. **Per-chunk QC on `submit_translation`** — `glossary_miss` turns a missing or different rendering into an error-level finding that keeps the chunk at the head of the queue.
-4. **Cross-chunk audit `check_consistency`** (also summarised by `job_status`, applied by `export_job`) — per-chunk QC can only see the chunk it is given, so a term added mid-job never re-checks the earlier chunks. This pass walks every chunk containing the term and lists the submitted translations that use another rendering, plus `submitted_before_term_existed` for the ones that predate the term.
-5. **Chunk fingerprints** — every chunk has a `chunk_sha`; `submit_translation` refuses a text whose fingerprint does not match the slot it is going into. This is the guard against the most common long-job failure: the model loses track of the index and submits chunk 8's translation into chunk 7. Paragraph QC alone cannot catch that when the paragraph counts happen to be equal.
+1. **Name mining at `open_job`** — capitalised tokens and two-word phrases (latin sources) or surname-anchored 2/3-character strings (han sources), filtered by frequency, a stoplist and "must also appear mid-sentence", returned as `name_candidates` with `count`, `first_chunk` and `in_glossary`. The list only tells the model which words are names; no one has to fill a form.
+2. **Learning renderings in `deliver`** — the source uses a name N times, so its Chinese rendering appears N times too: among the 2–6 character CJK strings with exactly that count, the longest wins (温特斯 over 温特), and a remaining tie is broken by where each first occurs — a tie too close to call waits for a clearer chunk. Recorded in the job glossary with zero model tokens and zero user editing.
+3. **Staged trust** — a fresh guess is `learned`: a different rendering elsewhere only warns. Once a second chunk independently uses it, it becomes `confirmed` and blocks like any agreed term. One bad guess cannot drag a whole book.
+4. **Boundary continuity in `next_chunk`** — `prev_tail` (last 200 chars of the previous chunk's source), `prev_translation_tail` (last 200 chars of its translation) and `prev_status`. Pronouns and elided subjects at a chunk start keep their antecedent.
+5. **Per-chunk QC on `submit_translation` + the `check_consistency` audit** — `glossary_miss` turns a missing or different rendering into an error-level finding that keeps the chunk at the head of the queue (warn, while the term is still `learned`); the audit walks every chunk containing the term, lists the ones using another rendering, and marks `submitted_before_term_existed`. **Chunk fingerprints** guard the most common long-job failure: every chunk has a `chunk_sha`, and `submit_translation` refuses a text that belongs to another slot — the model losing track and submitting chunk 8 into chunk 7, which paragraph QC cannot catch when the counts happen to match.
 
 Glossary entries are keyed on the source string, so add every alias you care about (`Arron`, `Ron`) as separate entries pointing at the same rendering.
 
@@ -178,7 +179,7 @@ Consistency is supposed to be a hard constraint enforced by a glossary. Hand tha
 ## Development
 
 ```bash
-python smoke_test.py   # end to end: stdio handshake + main flow + 62 regressions (R1-R62)
+python smoke_test.py   # end to end: stdio handshake + main flow + 65 regressions (R1-R65)
 ```
 
 Files: `server.py` (the MCP server), `smoke_test.py`, `pyproject.toml`, `LICENSE`, `readme-zh.md` (Chinese).

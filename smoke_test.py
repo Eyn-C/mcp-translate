@@ -939,13 +939,15 @@ def main():
     # R60: names outlive the job that introduced them. remember_glossary promotes
     # a volume's table into the account file, and from then on it wins over
     # whatever a later volume proposes — that is the 亚伦/阿伦 split, closed
+    gfile = Path(TMP) / "state" / "glossary.json"
+    if gfile.exists():          # names promoted by the earlier exports: not this test's
+        gfile.unlink()
     j60 = tool("open_job", {"title": "series-vol1",
                             "source_text": "Lena met Arron at the gate.",
                             "chunk_chars": 4000,
                             "glossary": {"Arron": "亚伦", "Lena": "莉娜"}})
     rem60 = tool("remember_glossary", {"job_id": j60["job_id"]})
-    assert rem60["ok"] and "Arron" in rem60["added"], rem60
-    gfile = Path(TMP) / "state" / "glossary.json"
+    assert rem60["ok"] and "Lena" in (rem60["added"] + rem60["changed"]), rem60
     assert json.loads(gfile.read_text(encoding="utf-8"))["terms"]["Arron"] == "亚伦"
     j60b = tool("open_job", {"title": "series-vol2",
                              "source_text": "Arron met Lena again.",
@@ -971,6 +973,65 @@ def main():
     g62 = tool("glossary_lookup", {"job_id": j62["job_id"]})["glossary"]
     assert g62 == {"Arron": "亚伦", "Lena": "莉娜"}, g62
     print("PASS R62 glossary inherited from another volume:", g62)
+
+    # R63: nobody types the dictionary. A rendering repeats as often as the name
+    # it renders, so the server reads it straight off the first translation
+    src63 = ("At dawn Marlow walked to the shed, Marlow opened the door and Marlow "
+             "looked inside.\n\n"
+             "Marlow said nothing at all; then Marlow closed it again and Marlow went back.")
+    j63 = tool("open_job", {"title": "learn-one", "source_text": src63,
+                            "chunk_chars": 150})
+    assert j63["chunks_total"] == 2, j63
+    p63 = tool("pull_chunk", {"job_id": j63["job_id"]})
+    d63 = tool("deliver", {"ticket": p63["ticket"],
+                           "text": "天亮时马洛走到棚屋，马洛推开了门，马洛往里看了看。"})
+    assert d63["glossary_learned"] == [{"term": "Marlow", "rendering": "马洛",
+                                        "count": 3}], d63
+    g63 = tool("glossary_lookup", {"job_id": j63["job_id"]})["glossary"]
+    assert g63["Marlow"] == "马洛", g63
+    print("PASS R63 rendering read off the translation:", d63["glossary_learned"])
+
+    # R64: a name the server guessed in one chunk is a hint (warn), not a
+    # contract (error) — it can only block once a second chunk agrees
+    src64 = ("Tobin drove the truck to the yard, Tobin parked it and Tobin got out.\n\n"
+             "At noon Tobin ate alone, Tobin paid and Tobin left.\n\n"
+             "Later Tobin called the office; Tobin waited and Tobin hung up.")
+    j64 = tool("open_job", {"title": "learn-staged", "source_text": src64,
+                            "chunk_chars": 100})
+    assert j64["chunks_total"] == 3, j64
+    q64 = tool("pull_chunk", {"job_id": j64["job_id"]})
+    c64 = tool("deliver", {"ticket": q64["ticket"],
+                           "text": "托宾把卡车开到院子，托宾停好车，托宾下了车。"})
+    assert c64["glossary_learned"][0]["rendering"] == "托宾", c64
+    w64 = tool("deliver", {"ticket": tool("pull_chunk",
+                                          {"job_id": j64["job_id"]})["ticket"],
+                           "text": "中午托比独自吃饭，托比付了钱，托比离开了。"})
+    assert w64["accepted"] is True and w64["status"] == "warn", w64
+    soft64 = [f for f in w64["findings"] if f["kind"] == "glossary_miss"]
+    assert soft64 and soft64[0]["soft"] is True, w64
+    k64 = tool("pull_chunk", {"job_id": j64["job_id"]})
+    d64 = tool("deliver", {"ticket": k64["ticket"],
+                           "text": "后来托宾给办公室打电话；托宾等着，托宾挂了电话。"})
+    assert d64["glossary_confirmed"] == ["Tobin"], d64
+    cons64 = tool("check_consistency", {"job_id": j64["job_id"]})
+    assert cons64["drift_chunks"] == [1], cons64
+    print("PASS R64 a guessed name warns first, blocks after confirmation:", soft64[0])
+
+    # R65: finishing a book feeds its names to the series dictionary, so the next
+    # volume inherits them without anyone touching the file
+    src65 = ("Calloway kept the ledger, Calloway counted twice and Calloway never spoke.\n\n"
+             "Later Calloway burned the ledger and Calloway walked away.")
+    j65 = tool("open_job", {"title": "learn-promote", "source_text": src65,
+                            "chunk_chars": 4000})
+    p65 = tool("pull_chunk", {"job_id": j65["job_id"]})
+    d65 = tool("deliver", {"ticket": p65["ticket"],
+                           "text": "卡洛威管着账本，卡洛威数了两遍，卡洛威一言不发。\n\n"
+                                   "后来卡洛威烧了账本，卡洛威走了。"})
+    assert d65["finished"] is True, d65
+    promo65 = (d65.get("export") or {}).get("glossary_promoted") or []
+    assert {"term": "Calloway", "rendering": "卡洛威"} in promo65, d65
+    assert json.loads(gfile.read_text(encoding="utf-8"))["terms"]["Calloway"] == "卡洛威"
+    print("PASS R65 finished book teaches the series dictionary:", promo65)
 
     proc.terminate()
 

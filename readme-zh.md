@@ -51,16 +51,18 @@
 - **续跑也吃新值**：`_resume_job` 每次续用 job 都会重叠全局表，改完字典不用重开任务。
 - **不允许各本自说自话**：`add_glossary` 遇到与全局表不同的译法直接拒绝，回执给 `using`；要改就 `remember_glossary(overrides={...})`。
 - **只放人名/地名/专名**。品牌与型号（`Ford`、`Taurus`、`Massey-Ferguson`）按 error 级硬约束会为了一处缺词重写整块近万字符，留在 job 级当软性习惯更划算。
-- 手工改也行：直接编辑 `glossary.json`，重启 MCP 进程后生效。
+
+**这张表不需要人填。** 服务端自己从译文里认人：中文译名出现的次数与源文原名出现的次数相等，所以收到第一块译文后就能把 `Marlow` 对应到"马洛"并记账（见下）。书翻完导出时，`_promote_learned` 再把这本书用稳了的人名并进 `glossary.json`（回执里 `glossary_promoted` 逐条列出被学到的名字），下一卷开书就自动继承。与已有条目冲突、或在本书里漂移过的名字不会晋升，留给 `remember_glossary(overrides={...})` 处理——自动晋升永远覆盖不了已经谈定的译法。
 
 ## 长篇小说里的人名/地名一致性
 
-四个机制，全部在服务端：
+五个机制，全部在服务端：
 
-1. **`open_job` 挖名字** —— 拉丁文取大写词与两词短语，中日韩按「姓氏 + 1~2 字」取 2/3 字串；再用出现次数、停用词表、"必须出现过句中出现"三重过滤，返回 `name_candidates`（含 `count`、`first_chunk`、`in_glossary`）。开工前把高频项写进 `glossary`，第一次出现就不是猜的。
-2. **`next_chunk` 跨块衔接** —— `prev_tail`（上一块原文末 200 字）、`prev_translation_tail`（上一块译文末 200 字）、`prev_status`。块首的代词、省略主语不再丢失指代对象。
-3. **`submit_translation` 逐块 QC** —— `glossary_miss` 会把"该译名缺失或换了个说法"判成 error 级，把该块留在队首。
-4. **`check_consistency` 跨块审计**（`job_status` 给摘要，`export_job` 自动附带）—— 逐块 QC 只看得见当前块，中途补的术语管不到前面的块。这个检查会遍历每个含该术语的块，列出译法不一致的块，并用 `submitted_before_term_existed` 标出"提交时间早于术语加入时间"的那些。
+1. **`open_job` 挖名字** —— 拉丁文取大写词与两词短语，中日韩按「姓氏 + 1~2 字」取 2/3 字串；再用出现次数、停用词表、"必须出现过句中出现"三重过滤，返回 `name_candidates`（含 `count`、`first_chunk`、`in_glossary`）。这份清单只是告诉模型"这些是专名"，不需要任何人填表。
+2. **`deliver` 从译文里认译名** —— 一块译文交上来，服务端数：源文里某个名字出现 N 次，译文里哪个 2~6 字中文串正好出现 N 次（同长度嵌套取最长：温特斯 胜过 温特；仍有多个就按首次出现位置区分，差距不够大就等下一块），记进 job 术语表。零模型 token、零人工。
+3. **信任分级** —— 刚认下的译名只是 `learned`：别处若换说法只报 warn，不拦块；等第二块独立用同一个译法，升级为 `confirmed`，之后才按 error 拦。避免一次误认把整本书带偏。
+4. **`next_chunk` 跨块衔接** —— `prev_tail`（上一块原文末 200 字）、`prev_translation_tail`（上一块译文末 200 字）、`prev_status`。块首的代词、省略主语不再丢失指代对象。
+5. **`submit_translation` 逐块 QC + `check_consistency` 跨块审计** —— `glossary_miss` 把"该译名缺失或换了个说法"判成 error 级（soft 术语判 warn），把该块留在队首；跨块审计遍历每个含该术语的块，用 `submitted_before_term_existed` 标出"提交时间早于术语加入时间"的那些。
 
 术语表以源文写法为键，所以别名（`Arron`、`Ron`）要各写一条、指向同一译法。
 
@@ -198,7 +200,7 @@ deliver(ticket, 译文)         ← 程序清洗 + QC + 决定下一步
 ## 开发
 
 ```bash
-python smoke_test.py   # 端到端：stdio 握手 + 主流程 + 62 条回归（R1–R62）
+python smoke_test.py   # 端到端：stdio 握手 + 主流程 + 65 条回归（R1–R65）
 ```
 
 文件：`server.py`（MCP server）、`smoke_test.py`、`pyproject.toml`、`LICENSE`、`readme.md`（英文）。

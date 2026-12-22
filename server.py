@@ -465,11 +465,157 @@ def _glossary_view(job: dict, text: str) -> dict:
 
 
 def _new_names(job: dict, idx: int, limit: int = 8) -> list[dict]:
-    """Proper nouns in this chunk that have no agreed rendering yet — the model
-    decides these once, records them, and every later chunk inherits them."""
+    """Proper nouns in this chunk that have no agreed rendering yet — the server
+    fills these itself from the translation (see `_learn_names`); the list is
+    only there so the model knows which names it is free to render."""
     cands = _name_candidates([job["chunks"][idx]], job.get("glossary") or {})
     return [{"name": c["name"], "count": c["count"]}
             for c in cands if not c["in_glossary"]][:limit]
+
+
+# ------------------------------------------------------------- learning names
+#
+# Nobody should have to fill the dictionary by hand, and a chat client cannot be
+# trusted to do it either: asked to record recurring names, it re-decides them
+# per book (Arron shipped as 亚伦 in volume one and 阿伦 in volume two). The
+# server reads them off the translation instead — a Chinese rendering of a name
+# repeats exactly as often as the Latin original does, so counting does the job
+# with zero model tokens and zero user editing.
+
+_CJK_RUN = re.compile(r"[\u4e00-\u9fff\u00b7]+")
+
+# Words that repeat as often as a name and would otherwise be mistaken for one.
+_ZH_STOP = {
+    "他们", "她们", "我们", "你们", "自己", "什么", "这个", "那个", "这样", "那样",
+    "但是", "然后", "已经", "现在", "时候", "一个", "没有", "就是", "还是", "所以",
+    "如果", "因为", "可以", "起来", "知道", "看见", "看着", "开始", "一边", "一次",
+    "一起", "前面", "后面", "里面", "外面", "声音", "地方", "东西", "样子", "事情",
+    "感觉", "脸上", "手里", "身上", "心里", "眼睛", "不会", "不能", "不是", "都是",
+    "只是", "只有", "一边", "接着", "似乎", "好像", "这里", "那里", "之后", "之前",
+    "同时", "而且", "或者", "不过", "于是", "终于", "突然", "立刻", "马上", "依然",
+    "仍旧", "仍然", "所有", "每个", "整个", "任何", "别的", "其他", "别人", "有人",
+}
+
+# characters that make a 2-6 char string a phrase, not a name
+_ZH_FUNC = "的了着过是在不没和与就都也还很把被给让对从向又再才只更最太更"
+
+
+def _cjk_counts(text: str, min_len: int = 2, max_len: int = 6):
+    counts: dict[str, int] = {}
+    first: dict[str, int] = {}
+    for run in _CJK_RUN.finditer(text or ""):
+        s, base = run.group(0), run.start()
+        for n in range(min_len, max_len + 1):
+            for i in range(len(s) - n + 1):
+                tok = s[i:i + n]
+                if tok.startswith("\u00b7") or tok.endswith("\u00b7"):
+                    continue
+                counts[tok] = counts.get(tok, 0) + 1
+                first.setdefault(tok, base + i)
+    return counts, first
+
+
+def _name_like(tok: str) -> bool:
+    if len(tok) < 2 or tok in _ZH_STOP:
+        return False
+    return not any(c in _ZH_FUNC for c in tok)
+
+
+def _learn_names(job: dict, idx: int, trans: str) -> dict:
+    """Record the renderings this chunk's translation chose for its new names.
+
+    A name's rendering repeats as often as the name: `Arron` eight times in the
+    source means 亚伦 eight times in the translation. Among the CJK strings with
+    that exact count, the longest wins (温特斯 over 温特), and leftovers are
+    separated by where they first occur. A guess stays `learned` — warn-level —
+    until a second chunk independently uses it, and only then blocks.
+    """
+    chunk = job["chunks"][idx]
+    src = chunk["source"]
+    g = job.setdefault("glossary", {})
+    origin = job.setdefault("glossary_origin", {})
+    seen = job.setdefault("glossary_seen", {})
+    confirmed: list[str] = []
+    for term, tgt in list(g.items()):
+        if origin.get(term) != "learned" or not _contains_term(src, term):
+            continue
+        if not _term_rendered(trans, term, str(tgt)):
+            continue
+        marks = sorted(set(seen.get(term) or []) | {idx})
+        seen[term] = marks
+        if len(marks) >= 2:          # two chunks agree: this is the book's spelling
+            origin[term] = "confirmed"
+            confirmed.append(term)
+    if not src or not trans:
+        return {"learned": [], "confirmed": confirmed}
+
+    counts, first = _cjk_counts(trans)
+    by_count: dict[int, list[str]] = {}
+    for tok, n in counts.items():
+        if n >= 3 and _name_like(tok):
+            by_count.setdefault(n, []).append(tok)
+    used = {str(v) for v in g.values()}
+    learned: list[dict] = []
+    for cand in _name_candidates([chunk], g):
+        name, n = cand["name"], cand["count"]
+        if name in g or n < 3:
+            continue
+        pool = [t for t in by_count.get(n, []) if t not in used]
+        if not pool:
+            continue
+        pool = [t for t in pool if not any(t != o and t in o for o in pool)]
+        ratio = src.find(name) / max(len(src), 1)
+        pool.sort(key=lambda t: abs(first[t] / max(len(trans), 1) - ratio))
+        if len(pool) > 1:
+            gap = (abs(first[pool[1]] / max(len(trans), 1) - ratio)
+                   - abs(first[pool[0]] / max(len(trans), 1) - ratio))
+            if gap < 0.1:            # several lookalikes: wait for a clearer chunk
+                continue
+        tok = pool[0]
+        g[name] = tok
+        origin[name] = "learned"
+        seen[name] = [idx]
+        used.add(tok)
+        learned.append({"term": name, "rendering": tok, "count": n})
+    return {"learned": learned, "confirmed": confirmed}
+
+
+def _soft_terms(job: dict) -> set[str]:
+    """Renderings the server guessed in one chunk: warn, never block, until a
+    second chunk confirms them."""
+    origin = job.get("glossary_origin") or {}
+    return {t for t, o in origin.items() if o == "learned"}
+
+
+def _promote_learned(job: dict) -> dict:
+    """A finished book teaches the account glossary its own names, so the next
+    volume opens already knowing them. Conflicting or drifting terms are left
+    for `remember_glossary(overrides=...)` — promotion is never allowed to
+    overwrite an agreed rendering."""
+    g = job.get("glossary") or {}
+    if not g:
+        return {"promoted": [], "kept": [], "skipped": []}
+    drifting = {d["term"] for d in _consistency(job)["drift"]}
+    mined = {c["name"] for c in _name_candidates(job["chunks"], {})}
+    terms = _global_glossary()
+    promoted, kept, skipped = [], [], []
+    for term, tgt in g.items():
+        tgt = str(tgt)
+        if term in terms:
+            if terms[term] != tgt:
+                skipped.append({"term": term, "kept": terms[term], "book": tgt})
+            continue
+        if term in drifting:
+            skipped.append({"term": term, "book": tgt, "why": "drifted in this book"})
+            continue
+        if term not in mined:
+            kept.append(term)         # appears too rarely to carry over
+            continue
+        terms[term] = tgt
+        promoted.append({"term": term, "rendering": tgt})
+    if promoted:
+        _write_global_glossary(terms)
+    return {"promoted": promoted, "kept": kept[:20], "skipped": skipped}
 
 
 # ---------------------------------------------------------------- QC checks
@@ -559,7 +705,9 @@ def _length_bounds(src_script: str, tgt_script: str) -> tuple[float, float]:
     return (0.20, 3.00)
 
 
-def _qc(src_paras: list[str], trans: str, glossary: dict, target_lang: str) -> list[dict]:
+def _qc(src_paras: list[str], trans: str, glossary: dict, target_lang: str,
+        soft: set[str] | None = None) -> list[dict]:
+    soft = soft or set()
     findings: list[dict] = []
     t_paras = _paragraphs(trans)
     aligned = True
@@ -610,7 +758,10 @@ def _qc(src_paras: list[str], trans: str, glossary: dict, target_lang: str) -> l
         # one paragraph with patch_chunk instead of regenerating the whole chunk
         where = [i for i, p in enumerate(src_paras) if _contains_term(p, term)]
         findings.append({
-            "level": "error", "kind": "glossary_miss",
+            # a rendering the server guessed once is a hint, not a contract: it
+            # only becomes blocking after a second chunk confirms it
+            "level": "warn" if term in soft else "error", "kind": "glossary_miss",
+            **({"soft": True} if term in soft else {}),
             "detail": f"term {term!r} appears in source but {tgt!r} missing from translation",
             "term": term, "expected": str(tgt), "para_index": where,
             "repair": "patch_chunk(seq, para_index, text) on the paragraphs above",
@@ -1106,8 +1257,10 @@ def open_job(title: str, source_text: str = "", source_path: str = "",
             "glossary_inherited_from": inherited_from or None,
             "glossary_overridden_by_global": overridden,
             "name_candidates": job["name_candidates"],
-            "note": "loop: pull_chunk -> translate -> deliver(ticket, text); "
-                    "put the recurring names into glossary before chunk 0"}
+            "note": "loop: pull_chunk -> translate -> deliver(ticket, text). "
+                    "Names are read off your translations and kept by the server — "
+                    "nothing to fill in by hand; just render names the same way "
+                    "each time and the dictionary follows"}
 
 
 @mcp.tool()
@@ -1201,7 +1354,8 @@ def submit_translation(job_id: str, chunk_index: int = -1, text: str = "",
                         "again and translate the chunk it returns"}
 
     paras_src = _paragraphs(job["chunks"][chunk_index]["source"])
-    findings = _qc(paras_src, text, job["glossary"], job["target_lang"])
+    findings = _qc(paras_src, text, job["glossary"], job["target_lang"],
+                   _soft_terms(job))
     level = "error" if any(f["level"] == "error" for f in findings) else (
         "warn" if findings else "ok")
     prev = job["translations"].get(str(chunk_index)) or {}
@@ -1214,12 +1368,17 @@ def submit_translation(job_id: str, chunk_index: int = -1, text: str = "",
         "at": time.strftime("%Y-%m-%dT%H:%M:%S"),
         "attempt_log": _log_attempt(prev, level, findings, None),
     }
+    picked = (_learn_names(job, chunk_index, text) if level != "error"
+              else {"learned": [], "confirmed": []})
     _write(job)
     nxt = _cursor(job)
     out = {"ok": True, "ack": True, "status": level, "findings": findings,
            "attempts": attempts, "verified": bool(chunk_sha.strip()),
            "chunk_index": chunk_index, "chunk_sha": expected_sha,
            "next_index": nxt, "finished": nxt is None}
+    if picked["learned"] or picked["confirmed"]:
+        out["glossary_learned"] = picked["learned"]
+        out["glossary_confirmed"] = picked["confirmed"]
     out.update(_pending_payload(job, nxt))
     if level == "error" and attempts >= MAX_ATTEMPTS:
         out["note"] = (f"chunk {chunk_index} failed {attempts} times and is deferred; "
@@ -1256,7 +1415,7 @@ def submit_frames(job_id: str, frames: list) -> dict:
             rejected.append({"seq": seq, "error": "text is empty"})
             continue
         findings = _qc(_paragraphs(job["chunks"][seq]["source"]), str(text),
-                       job["glossary"], job["target_lang"])
+                       job["glossary"], job["target_lang"], _soft_terms(job))
         level = "error" if any(f["level"] == "error" for f in findings) else (
             "warn" if findings else "ok")
         prev = job["translations"].get(str(seq)) or {}
@@ -1267,6 +1426,8 @@ def submit_frames(job_id: str, frames: list) -> dict:
             "text_sha": _sha(str(text)), "frame": header,
             "at": time.strftime("%Y-%m-%dT%H:%M:%S"),
         }
+        if level != "error":
+            _learn_names(job, seq, str(text))
         accepted.append({"seq": seq, "status": level})
     if accepted:
         _write(job)
@@ -1344,7 +1505,7 @@ def patch_chunk(job_id: str, seq: int, para_index: int, text: str) -> dict:
     paras[para_index] = str(text).strip()
     new_text = "\n\n".join(paras)
     findings = _qc(_paragraphs(job["chunks"][seq]["source"]), new_text,
-                   job["glossary"], job["target_lang"])
+                   job["glossary"], job["target_lang"], _soft_terms(job))
     level = "error" if any(f["level"] == "error" for f in findings) else (
         "warn" if findings else "ok")
     rec.update({"text": new_text, "status": level, "findings": findings,
@@ -1506,10 +1667,18 @@ def _export(job: dict, out_path: str = "", fmt: str = "md") -> dict:
     out = Path(out_path) if out_path else EXPORTS_DIR / f"{job['id']}-export.{fmt}"
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(body, encoding="utf-8")
-    return {"ok": True, "path": str(out), "exported": len(parts),
-            "message": f"成品已导出：{out}（{fmt}，{len(parts)}/{total} 块）",
-            "missing": missing, "flagged": flagged, "unverified": unverified,
-            "holes": holes, "integrity": integ, "consistency": cons}
+    receipt = {"ok": True, "path": str(out), "exported": len(parts),
+               "message": f"成品已导出：{out}（{fmt}，{len(parts)}/{total} 块）",
+               "missing": missing, "flagged": flagged, "unverified": unverified,
+               "holes": holes, "integrity": integ, "consistency": cons}
+    if fmt == "md":                      # teach the series once, not twice
+        promo = _promote_learned(job)
+        if promo["promoted"]:
+            receipt["glossary_promoted"] = promo["promoted"]
+            receipt["message"] += f"；{len(promo['promoted'])} 个人名已写入系列字典"
+        if promo["skipped"]:
+            receipt["glossary_skipped"] = promo["skipped"]
+    return receipt
 
 
 def _discard_dir() -> Path:
@@ -1902,7 +2071,8 @@ def deliver(job_id: str = "", ticket: str = "", text: str = "") -> dict:
         return {"ok": False, "error": "text is empty", "ticket": ticket,
                 "hint": "send the translation itself, not a description of it"}
     src_paras = _paragraphs(chunk["source"])
-    findings = _qc(src_paras, norm, job["glossary"], job["target_lang"])
+    findings = _qc(src_paras, norm, job["glossary"], job["target_lang"],
+                   _soft_terms(job))
     level = "error" if any(f["level"] == "error" for f in findings) else (
         "warn" if findings else "ok")
     prev = job["translations"].get(str(seq)) or {}
@@ -1923,6 +2093,8 @@ def deliver(job_id: str = "", ticket: str = "", text: str = "") -> dict:
         "at": time.strftime("%Y-%m-%dT%H:%M:%S"),
         "attempt_log": _log_attempt(prev, level, findings, secs),
     }
+    picked = (_learn_names(job, seq, norm) if level != "error"
+              else {"learned": [], "confirmed": []})
     _write(job)
 
     if level == "error":
@@ -1947,6 +2119,10 @@ def deliver(job_id: str = "", ticket: str = "", text: str = "") -> dict:
            "progress": f"{len(_submitted(job))}/{total}"}
     if findings:
         out["findings"] = findings
+    if picked["learned"] or picked["confirmed"]:
+        out["glossary_learned"] = picked["learned"]      # recorded, now enforced
+        if picked["confirmed"]:
+            out["glossary_confirmed"] = picked["confirmed"]
     if nxt is None:
         out["finished"] = True
         if job.get("auto_export", True):
@@ -2099,13 +2275,16 @@ def glossary_lookup(job_id: str = "", text: str = "") -> dict:
     if err:
         return err
     g = job.get("glossary") or {}
+    origin = job.get("glossary_origin") or {}
+    marks = {"learned": sorted(t for t, o in origin.items() if o == "learned"),
+             "confirmed": sorted(t for t, o in origin.items() if o == "confirmed")}
     if text.strip():
         return {"ok": True, "job_id": job["id"],
                 "matched": _glossary_hits(job, text), "glossary_total": len(g),
-                "global_total": len(_global_glossary())}
+                "global_total": len(_global_glossary()), **marks}
     return {"ok": True, "job_id": job["id"], "glossary": dict(list(g.items())[:300]),
             "glossary_total": len(g), "truncated": len(g) > 300,
-            "global_total": len(_global_glossary())}
+            "global_total": len(_global_glossary()), **marks}
 
 
 @mcp.tool()
