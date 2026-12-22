@@ -936,6 +936,42 @@ def main():
     assert "glossary_miss" in entries[0]["kinds"], entries
     print("PASS R59 attempt log survives a successful retry:", entries)
 
+    # R60: names outlive the job that introduced them. remember_glossary promotes
+    # a volume's table into the account file, and from then on it wins over
+    # whatever a later volume proposes — that is the 亚伦/阿伦 split, closed
+    j60 = tool("open_job", {"title": "series-vol1",
+                            "source_text": "Lena met Arron at the gate.",
+                            "chunk_chars": 4000,
+                            "glossary": {"Arron": "亚伦", "Lena": "莉娜"}})
+    rem60 = tool("remember_glossary", {"job_id": j60["job_id"]})
+    assert rem60["ok"] and "Arron" in rem60["added"], rem60
+    gfile = Path(TMP) / "state" / "glossary.json"
+    assert json.loads(gfile.read_text(encoding="utf-8"))["terms"]["Arron"] == "亚伦"
+    j60b = tool("open_job", {"title": "series-vol2",
+                             "source_text": "Arron met Lena again.",
+                             "chunk_chars": 4000,
+                             "glossary": {"Arron": "阿伦", "Ford": "福特"}})
+    assert j60b["glossary_overridden_by_global"] == [
+        {"term": "Arron", "asked": "阿伦", "using": "亚伦"}], j60b
+    g60 = tool("glossary_lookup", {"job_id": j60b["job_id"]})["glossary"]
+    assert g60["Arron"] == "亚伦" and g60["Ford"] == "福特", g60
+    print("PASS R60 account glossary outranks a volume's own rendering:", g60)
+
+    # R61: a volume cannot quietly re-render a fixed name; the refusal names the
+    # rendering to use instead of letting both spellings coexist in the series
+    raw61 = raw("add_glossary", {"job_id": j60b["job_id"], "pairs": {"Arron": "阿伦"}})
+    assert raw61["ok"] is False and raw61["conflicts"][0]["using"] == "亚伦", raw61
+    print("PASS R61 conflicting rendering refused:", raw61["conflicts"][0])
+
+    # R62: one call inherits an earlier volume's table, so a fresh book starts
+    # already knowing the cast instead of re-guessing every name
+    j62 = tool("open_job", {"title": "series-vol3", "source_text": "Ford drove past Lena.",
+                            "chunk_chars": 4000, "glossary_from": j60["job_id"]})
+    assert j62["glossary_inherited_from"] == j60["job_id"], j62
+    g62 = tool("glossary_lookup", {"job_id": j62["job_id"]})["glossary"]
+    assert g62 == {"Arron": "亚伦", "Lena": "莉娜"}, g62
+    print("PASS R62 glossary inherited from another volume:", g62)
+
     proc.terminate()
 
     print("SMOKE PASS")

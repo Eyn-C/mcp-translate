@@ -51,6 +51,43 @@ APP_HOME = Path(
     )
 )
 JOBS_DIR = APP_HOME / "jobs"
+# One glossary for the whole account, not one per job: a series is translated
+# volume by volume, and a per-job glossary let volume two rename Arron to 阿伦
+# while volume one had already shipped 亚伦. Names now outlive the job that
+# introduced them; this file wins over anything a job carries.
+GLOSSARY_FILE = APP_HOME / "glossary.json"
+
+
+def _global_glossary() -> dict:
+    try:
+        data = json.loads(GLOSSARY_FILE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    terms = data.get("terms") if isinstance(data, dict) else None
+    return {str(k): str(v) for k, v in (terms or {}).items() if str(k).strip()}
+
+
+def _write_global_glossary(terms: dict) -> None:
+    APP_HOME.mkdir(parents=True, exist_ok=True)
+    payload = {"terms": terms, "updated_at": time.strftime("%Y-%m-%dT%H:%M:%S")}
+    tmp = GLOSSARY_FILE.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(tmp, GLOSSARY_FILE)
+
+
+def _apply_global_glossary(job_glossary: dict) -> tuple[dict, list[dict]]:
+    """Fold the account-wide glossary over a job's own, global taking priority.
+
+    Returns (merged, overridden) where `overridden` names the terms the contract
+    changed, so open_job can say out loud that 阿伦 was replaced by 亚伦 instead
+    of silently handing back a different dictionary than the one asked for."""
+    merged = dict(job_glossary or {})
+    overridden = []
+    for term, tgt in _global_glossary().items():
+        if merged.get(term) not in (None, tgt):
+            overridden.append({"term": term, "asked": merged[term], "using": tgt})
+        merged[term] = tgt
+    return merged, overridden
 
 
 def _documents_dir() -> Path:
@@ -921,6 +958,16 @@ def _resume_job(data: dict, glossary: dict | None = None, note: str = "",
                 {k: time.strftime("%Y-%m-%dT%H:%M:%S") for k in merged})
             data["glossary_rev"] = int(data.get("glossary_rev", 0)) + 1
             _write(data)
+    # a resumed job picks up renames agreed after it was opened ("second volume
+    # keeps inheriting the series' names"), so the contract never goes stale
+    fixed, overridden = _apply_global_glossary(data.get("glossary") or {})
+    if overridden or fixed != (data.get("glossary") or {}):
+        changed = [k for k, v in fixed.items() if (data.get("glossary") or {}).get(k) != v]
+        data["glossary"] = fixed
+        data.setdefault("glossary_added", {}).update(
+            {k: time.strftime("%Y-%m-%dT%H:%M:%S") for k in changed})
+        data["glossary_rev"] = int(data.get("glossary_rev", 0)) + 1
+        _write(data)
     _set_current(data)
     return {"ok": True, "job_id": data["id"], "title": data.get("title"),
             "resumed": True,
@@ -929,6 +976,7 @@ def _resume_job(data: dict, glossary: dict | None = None, note: str = "",
             "done": len(_submitted(data)),
             "glossary_size": len(data.get("glossary") or {}),
             "glossary_merged": sorted(merged),
+            "glossary_overridden_by_global": overridden,
             "name_candidates": data.get("name_candidates")
             or _name_candidates(data["chunks"], data.get("glossary")),
             "note": note or f"unfinished job resumed (title: {data.get('title')!r})"}
@@ -938,7 +986,8 @@ def _resume_job(data: dict, glossary: dict | None = None, note: str = "",
 @_serialized(None)
 def open_job(title: str, source_text: str = "", source_path: str = "",
              target_lang: str = "zh-CN", style_guide: str = "",
-             glossary: dict | None = None, chunk_chars: int = 10000,
+             glossary: dict | None = None, glossary_from: str = "",
+             chunk_chars: int = 10000,
              auto_export: bool = True, force: bool = False,
              context_mode: str = "lean", pause_every: int = 0) -> dict:
     """Open (or resume) a translation job. Provide source_text OR source_path.
@@ -952,6 +1001,19 @@ def open_job(title: str, source_text: str = "", source_path: str = "",
     if chunk_chars < 100:
         return {"ok": False, "error": "chunk_chars must be >= 100"}
 
+    # glossary precedence: another job's table, then what the caller passed, then
+    # the account-wide contract, which always wins
+    seed: dict = {}
+    inherited_from = ""
+    if glossary_from.strip():
+        other, oerr = _resolve_job(glossary_from)
+        if oerr:
+            return oerr
+        seed.update(other.get("glossary") or {})
+        inherited_from = other["id"]
+    seed.update({str(k): str(v) for k, v in (glossary or {}).items() if str(k).strip()})
+    seed, overridden = _apply_global_glossary(seed)
+
     if not source_text and not source_path:
         # "continue the book" is a legitimate call: resume whatever is unfinished
         # under this title instead of demanding the file again
@@ -961,7 +1023,7 @@ def open_job(title: str, source_text: str = "", source_path: str = "",
             except (OSError, ValueError):
                 continue
             if data.get("title") == title and _cursor(data) is not None:
-                return _resume_job(data, glossary,
+                return _resume_job(data, seed or glossary,
                                    note="unfinished job with same title resumed",
                                    pause_every=pause_every)
         known = [{"job_id": j["id"], "title": j.get("title"), "done": len(_submitted(j)),
@@ -1006,7 +1068,7 @@ def open_job(title: str, source_text: str = "", source_path: str = "",
                     "done": len(_submitted(data)),
                     "note": "this source is already fully translated; call export_job, "
                             "or open_job(..., force=true) to start a fresh pass"}
-        return _resume_job(data, glossary,
+        return _resume_job(data, seed or glossary,
                            note="unfinished job for this same source resumed "
                                 f"(stored title: {data.get('title')!r})",
                            pause_every=pause_every)
@@ -1019,8 +1081,8 @@ def open_job(title: str, source_text: str = "", source_path: str = "",
         "source_sha": fp,
         "target_lang": target_lang,
         "style_guide": style_guide,
-        "glossary": glossary or {},
-        "glossary_added": {k: now for k in (glossary or {})},
+        "glossary": seed,
+        "glossary_added": {k: now for k in seed},
         "glossary_rev": 0,
         "chunk_chars": chunk_chars,
         "context_mode": context_mode if context_mode in ("lean", "full") else "lean",
@@ -1040,6 +1102,9 @@ def open_job(title: str, source_text: str = "", source_path: str = "",
     _set_current(job)
     return {"ok": True, "job_id": job["id"], "resumed": False,
             "chunks_total": len(chunks), "next_index": 0,
+            "glossary_size": len(job["glossary"]),
+            "glossary_inherited_from": inherited_from or None,
+            "glossary_overridden_by_global": overridden,
             "name_candidates": job["name_candidates"],
             "note": "loop: pull_chunk -> translate -> deliver(ticket, text); "
                     "put the recurring names into glossary before chunk 0"}
@@ -2036,21 +2101,33 @@ def glossary_lookup(job_id: str = "", text: str = "") -> dict:
     g = job.get("glossary") or {}
     if text.strip():
         return {"ok": True, "job_id": job["id"],
-                "matched": _glossary_hits(job, text), "glossary_total": len(g)}
+                "matched": _glossary_hits(job, text), "glossary_total": len(g),
+                "global_total": len(_global_glossary())}
     return {"ok": True, "job_id": job["id"], "glossary": dict(list(g.items())[:300]),
-            "glossary_total": len(g), "truncated": len(g) > 300}
+            "glossary_total": len(g), "truncated": len(g) > 300,
+            "global_total": len(_global_glossary())}
 
 
 @mcp.tool()
 @_serialized("job_id")
 def add_glossary(job_id: str, pairs: dict) -> dict:
-    """Add or override glossary terms (source -> target)."""
+    """Add or override glossary terms (source -> target). A term already fixed by
+    the account-wide glossary cannot be re-rendered differently here: the call
+    comes back rejected and names the rendering to use."""
     job, err = _job(job_id)
     if err:
         return err
     clean = {str(k): str(v) for k, v in (pairs or {}).items() if str(k).strip()}
     if not clean:
         return {"ok": False, "error": "pairs is empty"}
+    contract = _global_glossary()
+    clashes = [{"term": k, "asked": v, "using": contract[k]}
+               for k, v in clean.items() if k in contract and contract[k] != v]
+    if clashes:
+        return {"ok": False, "error": "conflicts with the account glossary",
+                "conflicts": clashes,
+                "hint": "use the rendering in `using`; to change it for every book "
+                        "call remember_glossary with the new value"}
     job["glossary"].update(clean)
     job.setdefault("glossary_added", {}).update(
         {k: time.strftime("%Y-%m-%dT%H:%M:%S") for k in clean})
@@ -2058,6 +2135,69 @@ def add_glossary(job_id: str, pairs: dict) -> dict:
     _write(job)
     return {"ok": True, "glossary_size": len(job["glossary"]), "added": sorted(clean),
             "glossary_rev": job["glossary_rev"]}
+
+
+@mcp.tool()
+@_serialized("job_id")
+def remember_glossary(job_id: str = "", overrides: dict | None = None) -> dict:
+    """Promote a job's glossary into the account-wide one, so the next volume of
+    the same series inherits these names instead of inventing new ones. Pass
+    `overrides` to change a rendering everywhere at once (it rewrites the global
+    entry and every unfinished job carrying the old value)."""
+    if job_id.strip():
+        job, err = _resolve_job(job_id)
+    else:
+        job, err = _current_job(), None
+        if job is None:
+            cands = _unfinished_jobs()
+            if not cands:
+                return {"ok": False, "error": "no job to take a glossary from",
+                        "hint": "pass job_id, or overrides only"}
+            job = cands[0]
+    if err:
+        return err
+
+    terms = _global_glossary()
+    added, changed = [], []
+    for k, v in ((job.get("glossary") or {}) if job else {}).items():
+        k, v = str(k), str(v)
+        if not k.strip():
+            continue
+        if k not in terms:
+            terms[k] = v
+            added.append(k)
+        elif terms[k] != v:
+            terms[k] = v
+            changed.append(k)
+    for k, v in (overrides or {}).items():
+        k, v = str(k), str(v)
+        if not k.strip():
+            continue
+        (changed if k in terms and terms[k] != v else added).append(k)
+        terms[k] = v
+    if not (added or changed):
+        return {"ok": True, "unchanged": True, "global_total": len(terms),
+                "note": "the account glossary already holds all of these renderings"}
+    _write_global_glossary(terms)
+
+    # push the corrected renderings into jobs that are still being translated;
+    # finished volumes are left alone on purpose, their text is already shipped
+    touched = []
+    for data in _all_jobs():
+        if _cursor(data) is None and not _submitted(data):
+            continue
+        fixed, overridden = _apply_global_glossary(data.get("glossary") or {})
+        if not overridden:
+            continue
+        data["glossary"] = fixed
+        data["glossary_rev"] = int(data.get("glossary_rev", 0)) + 1
+        _write(data)
+        touched.append({"job_id": data["id"], "terms": sorted(
+            {o["term"] for o in overridden})})
+    return {"ok": True, "added": sorted(added), "changed": sorted(changed),
+            "global_total": len(terms), "jobs_updated": touched,
+            "note": "new jobs inherit this table; unfinished jobs were re-pointed, "
+                    "finished volumes keep the text they shipped"}
 
 
 def main() -> None:

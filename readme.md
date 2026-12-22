@@ -19,7 +19,7 @@ Long-session translation degrades: history dilutes the context, the model imitat
 
 | Tool | Purpose |
 | --- | --- |
-| `open_job` | Start a job: chunks the source at paragraph boundaries (default `chunk_chars=10000`) and returns **mined name candidates** (recurring proper nouns) so the glossary can be filled before chunk 0. Re-opening an **unfinished** job for the same source resumes it (even if the title differs) and merges any new glossary; a finished job is not reused unless `force=true` |
+| `open_job` | Start a job: chunks the source at paragraph boundaries (default `chunk_chars=10000`) and returns **mined name candidates** (recurring proper nouns) so the glossary can be filled before chunk 0. `glossary_from=<another job>` inherits the previous volume's names outright. Re-opening an **unfinished** job for the same source resumes it (even if the title differs) and merges any new glossary; a finished job is not reused unless `force=true` |
 | `next_chunk` | Fetch the current pending chunk (source + paragraph count + target language + `chunk_sha` + `source_head` + glossary + rolling summary + previous chunk's source tail / translation tail / status + deferred list + findings from the last failed attempt) |
 | `submit_translation` | Submit one translation frame. `chunk_index=-1` means "the pending chunk". Pass the whole `frame` from `next_chunk`: `job_id`, `seq`, `source_sha` and `prev_source_sha` are validated **before anything is written** (`wrong_job` / `wrong_slot` / `broken_chain`), so a translation cannot land in another chunk's slot. Server runs deterministic QC and stores the payload with a `text_sha` checksum |
 | `submit_frames` | Batch-submit several frames (out-of-order allowed); every frame gets its own ACK/NACK, so one bad frame never blocks the good ones |
@@ -28,10 +28,25 @@ Long-session translation degrades: history dilutes the context, the model imitat
 | `check_consistency` | Audit every glossary term across all submitted chunks and report chunks whose rendering drifted (including chunks translated before the term was added) |
 | `export_job` | Export the result (md/txt), reporting missing chunks, QC-flagged chunks and glossary drift |
 | `rechunk` | Change the chunk size for the **untranslated tail** mid-flight (e.g. 4000→10000): translations before `from_seq` are kept, the source is verified byte-identical, only the split points move |
-| `add_glossary` | Add or override glossary terms mid-job |
+| `add_glossary` | Add or override glossary terms mid-job. A rendering that contradicts the account-wide glossary is refused, and the reply names the one to use |
+| `remember_glossary` | Promote a job's glossary into the **account-wide** one (`glossary.json`) so the next volume of the series inherits it; `overrides={"Arron":"亚伦"}` rewrites a rendering everywhere at once and re-points unfinished jobs |
 | `glossary_lookup` | Ask the dictionary: with `text` it returns the renderings that text must use; without, the whole table (first 300). Each chunk is served only the terms it contains |
 
 Every tool answers `{"ok": false, "error": "job not found: ..."}` for an unknown job instead of raising.
+
+## One glossary across volumes
+
+`glossary.json` in the `MCP_TRANSLATE_HOME` root is shared by every job on the machine:
+
+```json
+{"terms": {"Arron": "亚伦", "Rachel": "瑞秋"}, "updated_at": "2026-12-23T00:16:00"}
+```
+
+- **It wins.** `open_job` merges the glossary of another job (`glossary_from`), then the one you passed, then the account-wide table — last one takes precedence, so volume two proposing 阿伦 for `Arron` gets 亚伦 back, with `glossary_overridden_by_global: [{"term": "Arron", "asked": "阿伦", "using": "亚伦"}]` saying so out loud.
+- **Resumes pick up renames.** `_resume_job` re-applies the global table on every resume, so editing the file does not mean reopening the book.
+- **No volume gets to disagree.** `add_glossary` refuses a rendering that differs from the global one and returns the one in force; to change it for the whole series, `remember_glossary(overrides={...})`.
+- **People, places, proper nouns only.** Brands and models (`Ford`, `Taurus`, `Massey-Ferguson`) as error-level terms cost a full ~10K-character chunk rewrite over one missing word; keep those at job level as a soft habit.
+- Editing the JSON by hand works too: it is re-read per request, no restart reasoning required.
 
 ## Keeping names consistent in a long novel
 
@@ -163,7 +178,7 @@ Consistency is supposed to be a hard constraint enforced by a glossary. Hand tha
 ## Development
 
 ```bash
-python smoke_test.py   # end to end: stdio handshake + main flow + 59 regressions (R1-R59)
+python smoke_test.py   # end to end: stdio handshake + main flow + 62 regressions (R1-R62)
 ```
 
 Files: `server.py` (the MCP server), `smoke_test.py`, `pyproject.toml`, `LICENSE`, `readme-zh.md` (Chinese).
