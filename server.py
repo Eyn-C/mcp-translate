@@ -590,7 +590,39 @@ def _qc(src_paras: list[str], trans: str, glossary: dict, target_lang: str) -> l
                 "detail": f"translation/source non-space char ratio {ratio:.2f} "
                           f"outside {lo:.2f}-{hi:.2f} for {src_script or '?'}->{tgt_script or '?'}",
             })
+    # Leftover latin is only meaningful when the target script is CJK: an English
+    # or French translation is all latin by definition.
+    if {s.lower() for s in tgt_scripts} & {"han", "hiragana", "katakana", "hangul"}:
+        stray = _stray_latin(trans)
+        if stray:
+            findings.append({
+                "level": "warn", "kind": "stray_latin",
+                "detail": f"untranslated latin left in the text: {', '.join(stray[:8])}"
+                          + (f" (+{len(stray) - 8})" if len(stray) > 8 else ""),
+                "words": stray,
+            })
     return findings
+
+
+# Words that are legitimately latin inside a Chinese paragraph: URLs, brand and
+# model names. Anything else of three or more letters is reported as leftover —
+# the export of one real book carried 93 of them ("rattling", "meanwhile",
+# "hood"), which per-chunk QC at the time could not see at all.
+_LATIN_OK = {"www", "http", "https", "com", "org", "net", "io",
+             "mba", "ihop", "ram", "gmc", "bmw", "tv", "pc", "gps",
+             "dna", "diy", "atm", "hiv", "usb", "dvd", "cd", "pdf"}
+
+
+def _stray_latin(text: str) -> list[str]:
+    seen: list[str] = []
+    for m in re.finditer(r"[A-Za-z][A-Za-z'\-]{2,}", text):
+        w = m.group(0)
+        low = w.lower().strip("'-")
+        if len(low) < 3 or low in _LATIN_OK:
+            continue
+        if w not in seen:
+            seen.append(w)
+    return seen
 
 
 # ---------------------------------------------------------------- job helpers
@@ -696,14 +728,28 @@ def _consistency(job: dict, limit: int = 20) -> dict:
                                               if stamp and trans[str(i)].get("at", "") <= stamp],
         })
     weak = _weak_coverage(job)
+    stray = _stray_chunks(job)
     return {"terms_checked": len(glossary),
             "drift": drift[:limit],
             "drift_terms": len(drift),
             "drift_chunks": sorted({i for d in drift for i in d["chunks"]}),
             "weak_coverage": weak[:limit],
             "weak_chunks": sorted({w["chunk"] for w in weak}),
+            "stray_latin": stray[:limit],
+            "stray_chunks": sorted({s["chunk"] for s in stray}),
             "pending_chunks": sorted(pending),
             "clean": not drift}
+
+
+def _stray_chunks(job: dict) -> list[dict]:
+    """Chunks whose translation still carries latin words, worst first."""
+    out = []
+    for i in _submitted(job):
+        words = _stray_latin(job["translations"][str(i)]["text"])
+        if words:
+            out.append({"chunk": i, "count": len(words), "words": words[:12]})
+    out.sort(key=lambda s: -s["count"])
+    return out
 
 
 def _weak_coverage(job: dict, min_mentions: int = 3,
@@ -1291,6 +1337,8 @@ def check_consistency(job_id: str) -> dict:
            "drift_chunks": cons["drift_chunks"],
            "weak_coverage": cons["weak_coverage"],
            "weak_chunks": cons["weak_chunks"],
+           "stray_latin": cons["stray_latin"],
+           "stray_chunks": cons["stray_chunks"],
            "pending_chunks": cons["pending_chunks"], "clean": cons["clean"]}
     if not cons["clean"]:
         out["hint"] = ("resubmit the drifting chunks with the agreed rendering; "
@@ -1355,6 +1403,7 @@ def _export(job: dict, out_path: str = "", fmt: str = "md") -> dict:
                 if not integ["ok"] else "") + \
                (f"; glossary drift in chunks {_compact(cons['drift_chunks'])}" if not cons["clean"] else "") + \
                (f"; thin name coverage in chunks {_compact(cons['weak_chunks'])}" if cons["weak_coverage"] else "") + \
+               (f"; untranslated latin in chunks {_compact(cons['stray_chunks'])}" if cons["stray_chunks"] else "") + \
                "\n\n" + body
     out = Path(out_path) if out_path else EXPORTS_DIR / f"{job['id']}-export.{fmt}"
     out.parent.mkdir(parents=True, exist_ok=True)

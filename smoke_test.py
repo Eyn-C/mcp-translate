@@ -42,7 +42,7 @@ BAD = "长城已立了三百年，没人记得是谁建造的。商人交过路�
 
 ZH = [
     "城墙已立了三百年，没人记得是谁建造的。商人按例交过路费，士兵在影子里守夜，孩子们在门前玩耍。",
-    "fall 的清晨，风从东边带来烟味，城墙的传令兵溜过城门，带着没人想听的消息。",
+    "陷落那天的清晨，风从东边带来烟味，城墙的传令兵溜过城门，带着没人想听的消息。",
     "入夜时难民抵达河边，身后的城墙在有生之年第一次沉默了。",
 ]
 
@@ -894,6 +894,24 @@ def main():
     assert cons57["weak_chunks"] == [0], cons57
     assert cons57["weak_coverage"][0]["source_mentions"] == 6, cons57
     print("PASS R57 thin name coverage is reported:", cons57["weak_coverage"][0])
+
+    # R58: english left inside a Chinese paragraph is a warning, not a rejection:
+    # brands and model numbers are legitimate, and blocking a chunk over them
+    # would cost a whole regeneration
+    src58 = "They stopped at the hardware store for a new Briggs & Stratton engine."
+    j58 = tool("open_job", {"title": "stray-latin", "source_text": src58,
+                            "chunk_chars": 4000})
+    p58 = tool("pull_chunk", {"job_id": j58["job_id"]})
+    d58 = tool("deliver", {"ticket": p58["ticket"],
+                           "text": "他们在五金店停下来，买了一台新的 Briggs & Stratton 发动机，"
+                                   "顺便 meanwhile 把油桶都加满了。"})
+    kinds58 = [f["kind"] for f in (d58.get("findings") or [])]
+    assert d58.get("accepted") is True and d58.get("status") == "warn", d58
+    assert "stray_latin" in kinds58, d58
+    cons58 = tool("check_consistency", {"job_id": j58["job_id"]})
+    assert cons58["stray_chunks"] == [0], cons58
+    assert "meanwhile" in cons58["stray_latin"][0]["words"], cons58
+    print("PASS R58 leftover latin is a warning:", cons58["stray_latin"][0]["words"])
 
     proc.terminate()
 
