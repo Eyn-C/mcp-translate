@@ -35,9 +35,13 @@ import time
 import unicodedata
 from pathlib import Path
 
+import mcp.types as types
+
 try:  # mcp >= 2
+    from mcp.server.mcpserver import Context
     from mcp.server.mcpserver import MCPServer as FastMCP
 except ImportError:  # mcp 1.x
+    from mcp.server.fastmcp import Context
     from mcp.server.fastmcp import FastMCP
 
 APP_HOME = Path(
@@ -1931,6 +1935,43 @@ def add_glossary(job_id: str, pairs: dict) -> dict:
     _write(job)
     return {"ok": True, "glossary_size": len(job["glossary"]), "added": sorted(clean),
             "glossary_rev": job["glossary_rev"]}
+
+
+@mcp.tool()
+async def check_sampling(ctx: Context, prompt: str = "只回两个字：可以") -> dict:
+    """Diagnostic: can this server drive the client's own model by itself?
+
+    MCP sampling lets a server send a prompt straight to the client's model and
+    get the completion back, with no chat turn, no assistant message and no
+    context carried between calls. If the client supports it, translation stops
+    needing the chat at all: one call per chunk, the chunk text plus its glossary
+    slice as the only input, the translation as the only output.
+
+    Returns the capabilities the client declared in `initialize` plus the result
+    of one real round-trip, so a failure shows *where* it failed: capability not
+    declared vs. declared but unimplemented vs. declined by the user. Read-only.
+    """
+    try:
+        caps = json.loads(json.dumps(ctx.client_capabilities, default=str))
+    except Exception as exc:                                  # noqa: BLE001
+        caps = f"unreadable: {type(exc).__name__}: {exc}"
+    out: dict = {"client_capabilities": caps}
+    try:
+        msg = await ctx.session.create_message(
+            messages=[types.SamplingMessage(
+                role="user",
+                content=types.TextContent(type="text", text=prompt))],
+            max_tokens=64,
+            system_prompt="你是回声器：只回一句短语，不要解释，不要调用工具。",
+        )
+        block = getattr(msg, "content", None)
+        out.update({"sampling": "ok",
+                    "model": getattr(msg, "model", None),
+                    "text": getattr(block, "text", None) or str(block)[:200]})
+    except Exception as exc:                                  # noqa: BLE001
+        out.update({"sampling": "failed",
+                    "error": f"{type(exc).__name__}: {exc}"[:400]})
+    return out
 
 
 def main() -> None:
