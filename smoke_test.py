@@ -586,6 +586,23 @@ def main():
     assert Path(d40["export"]["path"]).exists(), d40.get("export")
     print("PASS R40 finish auto-exports:", Path(d40["export"]["path"]).name)
 
+    # R41: deliver works with the ticket alone — no job_id, no index, no sha
+    j41 = tool("open_job", {"title": "ticket-only", "target_lang": "zh-CN",
+                            "chunk_chars": 100, "source_text": src37})
+    p41 = tool("pull_chunk", {})
+    assert p41.get("job_id") in (None, j41["job_id"]) and p41["para_count"] == 1, p41
+    assert re.fullmatch(r"t000\.[0-9a-f]{10}", p41["ticket"]), p41["ticket"]
+    d41 = tool("deliver", {"ticket": p41["ticket"],
+                           "text": "雾还没散，渡船就离了码头，船上是四个乘客和一条没人认领的狗。"})
+    assert d41["accepted"] is True and d41["progress"].endswith("/3"), d41
+    assert "deliver(ticket=" in d41["next"], d41
+    print("PASS R41 deliver by ticket alone:", d41["progress"])
+
+    # R42: pull_chunk with no job_id continues the newest unfinished job
+    p42 = tool("pull_chunk", {})
+    assert p42["ticket"] == d41["ticket"] and p42["source"] == d41["source"], p42
+    print("PASS R42 pull_chunk resumes newest job:", p42["ticket"])
+
     proc.terminate()
     print("SMOKE PASS")
 

@@ -19,8 +19,8 @@
 
 | 工具 | 作用 |
 | --- | --- |
-| `pull_chunk` | **推荐入口（程序驱动）**。服务端决定下一块是哪个，只回：`ticket`（不透明票据）、原文、段落数、上一块原文尾部、术语表、进度 `12/51`。模型不需要记索引、sha、job 状态 |
-| `deliver` | **推荐入口（程序驱动）**。交回这张票的译文。服务端做机械清洗（去 `译文：` 前缀、统一换行、单换行改空行）→ QC → 决定下一步：通过就返回**下一张票 + 它的原文**；不通过就返回 `accepted:false` 和 `fix` 指令，票继续有效。最后一块通过时自动导出，客户端不用调 `export_job` |
+| `pull_chunk` | **推荐入口**。服务端决定下一块是哪个，只回：`ticket`（不透明票据）、原文、段落数、上一块原文尾部、术语表、进度 `12/51`，以及一句 `next` 告诉你下一步。`job_id` 可省略，默认取最新的未完成 job |
+| `deliver` | **推荐入口**。交回这张票的译文，`job_id` 也可省略——票自带身份。服务端做机械清洗（去 `译文：` 前缀、统一换行、单换行改空行）→ QC → 决定下一步：通过就返回**下一张票 + 它的原文 + 一句 `next`**；不通过就返回 `accepted:false` 和 `fix` 指令，票继续有效。最后一块通过时自动导出 |
 | `patch_chunk` | 只改一块里的某一段（`seq`、`para_index`）。单点返工不再重写整块 |
 | `open_job` | 开一个翻译 job：服务端按段落边界切块（默认 `chunk_chars=4000`），并返回**挖掘出的人名/地名候选**，便于在第 0 块之前就把术语表填好；同名**未完成** job 自动续用并合并新传入的术语表，已完成的不复用；`auto_export=True` 时最后一块通过即自动落盘 |
 | `next_chunk` | 取当前待翻块（原文 + 段落数 + 目标语言 + `chunk_sha` 指纹 + 原文开头 + 术语表 + 前文滚动摘要 + 上一块原文尾部/译文尾部/状态 + 延后块列表 + 上次未过的 findings）。手动挡，兼容旧提示词 |
@@ -126,39 +126,35 @@ pip install -e .        # 或：uv sync / pip install "mcp>=1.2.0"
 
 ## 程序驱动循环（推荐）
 
-聊天助手型客户端没有自主循环，让它自己记索引、拼帧头，注意力一散就错位。所以把机械活全部收进服务端：
+聊天助手型客户端没有自主循环，让它自己记索引、拼帧头，注意力一散就错位。所以机械活全部收进服务端：
 
 ```
-模型：pull_chunk(job_id)                      ← 程序决定翻哪块，给一张票
-模型：翻译这一块（只做翻译）
-模型：deliver(job_id, ticket, 译文)            ← 程序清洗 + QC + 决定下一步
-         ├─ accepted:true  → 回执里已经是下一张票 + 它的原文，直接接着翻
-         ├─ accepted:false → 回执 `fix` 说清哪段哪词不对，票仍有效；patch_chunk 改那一段
-         └─ finished:true  → 成品已自动落盘，回执带 export.path
+pull_chunk()                 ← 程序决定翻哪块，给一张票 + 一句 next
+（模型只翻译这一段）
+deliver(ticket, 译文)         ← 程序清洗 + QC + 决定下一步
+   ├─ accepted:true  → 回执里已经是下一张票 + 它的原文 + 新的 next
+   ├─ accepted:false → fix 说清哪段哪词不对，票仍有效；patch_chunk 改那一段
+   └─ finished:true  → 成品已自动落盘，回执带 export.path
 ```
 
-模型要记住的东西只有两样：`job_id` 和“把 `ticket` 原样抄回来”。索引、校验和、链、重试计数、延后、导出全部由程序算。
+模型要记的东西为零：`job_id` 可以省略（`pull_chunk` 取最新未完成 job，`deliver` 靠票自证身份），索引、校验和、链、重试计数、延后、导出全由程序算。提示词因此只剩两行。
 
 ## 翻译助手提示词（贴进 system prompt）
 
 ```
-你只做翻译，其余都交给程序。
+你是翻译。
 
-循环：
-1. pull_chunk(job_id) → 拿到 ticket 和一块原文
-2. 翻译它：段落数必须等于 para_count，段间空一行，术语按 glossary，开头接着 prev_tail
-3. deliver(job_id, ticket, 译文)
-   - accepted:true → 原文已换成下一块，回到第 2 步
-   - accepted:false → 按 fix 改：个别段的问题用 patch_chunk(job_id, seq, para_index, 该段新译文)，否则用同一张票重交
-   - finished:true → 结束了，成品程序已导出
+反复做：把 pull_chunk 返回的 source 译成中文，用 deliver(ticket, text=译文) 交回。
 
-规则：ticket 原样复制，不要改；回复只写一行进度（如 `12/51`）；不复述原文、不贴译文、不解释、不写脚本。
+直到 finished: true 为止。不要解释，不要写脚本。
 ```
+
+细节都写在工具描述和回执里（每次回执带 `next`、`fix`），提示词不重复它们。
 
 ## 开发
 
 ```bash
-python smoke_test.py   # 端到端：stdio 握手 + 主流程 + 36 条回归（R1–R40）
+python smoke_test.py   # 端到端：stdio 握手 + 主流程 + 42 条回归（R1–R42）
 ```
 
 文件：`server.py`（MCP server）、`smoke_test.py`、`pyproject.toml`、`LICENSE`、`readme.md`（英文）。

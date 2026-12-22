@@ -915,9 +915,11 @@ def patch_chunk(job_id: str, seq: int, para_index: int, text: str) -> dict:
                 "text_sha": _sha(new_text), "patched": True,
                 "at": time.strftime("%Y-%m-%dT%H:%M:%S")})
     _write(job)
-    return {"ok": True, "ack": True, "seq": seq, "para_index": para_index,
-            "status": level, "findings": findings,
-            "paragraphs": len(paras), "text_sha": rec["text_sha"]}
+    out = {"ok": True, "ack": True, "seq": seq, "para_index": para_index,
+           "status": level, "findings": findings,
+           "paragraphs": len(paras), "text_sha": rec["text_sha"]}
+    out.update(_next_prompt(job))
+    return out
 
 
 @mcp.tool()
@@ -1050,6 +1052,45 @@ def _export(job: dict, out_path: str = "", fmt: str = "md") -> dict:
             "holes": holes, "integrity": integ, "consistency": cons}
 
 
+def _latest_unfinished() -> dict | None:
+    """Newest job that still has work, so a client never has to remember a job_id."""
+    best, best_key = None, ("", 0.0)
+    for jf in _jobs_dir().glob("*.json"):
+        try:
+            data = json.loads(jf.read_text(encoding="utf-8"))
+            mtime = jf.stat().st_mtime
+        except (OSError, ValueError):
+            continue
+        if _cursor(data) is None:
+            continue
+        key = (str(data.get("created", "")), mtime)
+        if best is None or key > best_key:
+            best, best_key = data, key
+    return best
+
+
+def _job_by_ticket(ticket: str) -> tuple[dict | None, dict | None]:
+    """Resolve a job from its ticket alone: the ticket is self-authenticating."""
+    raw = str(ticket or "").strip()
+    if not re.fullmatch(r"[tT]?\d{1,6}\s*[.\-:]\s*[0-9a-fA-F]{10}", raw):
+        return None, {"ok": False, "error": "bad_ticket",
+                      "detail": f"cannot read ticket {ticket!r}",
+                      "hint": "call pull_chunk to get one"}
+    seq, sig = int(re.match(r"[tT]?(\d+)", raw).group(1)), raw.split(".")[-1].split(":")[-1].lower()[-10:]
+    for jf in sorted(_jobs_dir().glob("*.json")):
+        try:
+            data = json.loads(jf.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not 0 <= seq < len(data.get("chunks", [])):
+            continue
+        if _ticket(data, seq).split(".")[1] == sig:
+            return data, None
+    return None, {"ok": False, "error": "unknown_ticket",
+                  "detail": f"no job owns ticket {raw}",
+                  "hint": "call pull_chunk to get a fresh ticket"}
+
+
 def _salt(job: dict) -> str:
     """Deterministic per-job salt for tickets: survives restarts, needs no state."""
     return str(job.get("ticket_salt") or (str(job.get("id")) + str(job.get("created", ""))))
@@ -1120,14 +1161,37 @@ def _fix_hint(findings: list[dict], para_count: int) -> list[str]:
     return hints
 
 
+def _next_prompt(job: dict) -> dict:
+    """The next action, spelled out by the server after every accepted payload."""
+    nxt = _cursor(job)
+    if nxt is None:
+        out = {"finished": True}
+        if job.get("auto_export", True):
+            out["export"] = _export(job)
+        return out
+    tk = _ticket(job, nxt)
+    return {"ticket": tk, "source": job["chunks"][nxt]["source"],
+            "para_count": job["chunks"][nxt]["para_count"],
+            "next": f"把 source 译成 {job['target_lang']}，然后 "
+                    f"deliver(ticket={tk}, text=译文)"}
+
+
 @mcp.tool()
-def pull_chunk(job_id: str) -> dict:
-    """Program-driven loop, step 1. The server decides which chunk is next and
-    hands back one chunk plus an opaque `ticket`. Translate it, then call
-    deliver(job_id, ticket, text): one tool call per chunk, nothing to remember."""
-    job, err = _job(job_id)
+def pull_chunk(job_id: str = "") -> dict:
+    """Loop step 1. The server picks the chunk, you translate it.
+
+    Returns `ticket` + `source` (+ `para_count`, `glossary`, `prev_tail`).
+    `job_id` may be omitted: the newest unfinished job is used.
+    After translating, call deliver(ticket=..., text=...)."""
+    if job_id.strip():
+        job, err = _job(job_id)
+    else:
+        job = _latest_unfinished()
+        err = None if job else {"ok": False, "error": "no unfinished job",
+                                "hint": "call open_job first, or list_jobs"}
     if err:
         return err
+    job_id = job["id"]
     idx = _cursor(job)
     total = len(job["chunks"])
     done = len(_submitted(job))
@@ -1148,17 +1212,21 @@ def pull_chunk(job_id: str) -> dict:
             "progress": f"{done}/{total}",
             "retry": rec.get("attempts", 0),
             "findings": rec.get("findings", []),
-            "note": "translate this chunk, then deliver(job_id, ticket, text)"}
+            "next": f"把 source 译成 {job['target_lang']}，然后 deliver(ticket={_ticket(job, idx)}, text=译文)"}
 
 
 @mcp.tool()
-def deliver(job_id: str, ticket: str, text: str = "") -> dict:
-    """Program-driven loop, step 2. Hand back the translation of the ticketed
-    chunk. The server cleans formatting, runs QC and decides what happens next:
-    accepted -> returns the next ticket + its source (keep looping);
-    refused -> returns `fix` instructions and the same ticket (fix one paragraph
-    with patch_chunk, or deliver again). Nothing to track on your side."""
-    job, err = _job(job_id)
+def deliver(job_id: str = "", ticket: str = "", text: str = "") -> dict:
+    """Loop step 2. Hand back the translation of the ticketed chunk.
+
+    `job_id` may be omitted — the ticket identifies the job. The server cleans
+    formatting, runs QC, then decides: accepted → the next ticket and its source
+    are in the reply; refused → `fix` says what to change and the ticket stays
+    valid; finished → the book is already exported."""
+    if job_id.strip():
+        job, err = _job(job_id)
+    else:
+        job, err = _job_by_ticket(ticket)
     if err:
         return err
     seq, terr = _parse_ticket(job, ticket)
@@ -1177,9 +1245,10 @@ def deliver(job_id: str, ticket: str, text: str = "") -> dict:
     prev = job["translations"].get(str(seq)) or {}
     if level != "error" and prev.get("status") in ("ok", "warn") \
             and prev.get("text") == norm:
-        return {"ok": True, "accepted": True, "duplicate": True, "status": level,
-                "progress": f"{len(_submitted(job))}/{total}",
-                "note": "already stored; pull_chunk for the next one"}
+        dup = {"ok": True, "accepted": True, "duplicate": True, "status": level,
+               "progress": f"{len(_submitted(job))}/{total}"}
+        dup.update(_next_prompt(job))
+        return dup
     attempts = int(prev.get("attempts", 0)) + 1
     job["translations"][str(seq)] = {
         "text": norm, "status": level, "findings": findings, "attempts": attempts,
@@ -1190,12 +1259,12 @@ def deliver(job_id: str, ticket: str, text: str = "") -> dict:
     _write(job)
 
     if level == "error":
+        hints = _fix_hint(findings, chunk["para_count"])
         out = {"ok": True, "accepted": False, "status": level,
                "findings": findings, "attempts": attempts, "ticket": ticket,
                "progress": f"{len(_submitted(job))}/{total}",
-               "fix": _fix_hint(findings, chunk["para_count"]),
-               "note": "stored but refused: fix per `fix`, then patch_chunk or "
-                       "deliver the same ticket again"}
+               "fix": hints,
+               "next": "按 fix 改一句就 patch_chunk，或者改完用同一张票再 deliver"}
         if attempts >= MAX_ATTEMPTS:
             nxt = _cursor(job)
             out["deferred"] = True
@@ -1219,7 +1288,9 @@ def deliver(job_id: str, ticket: str, text: str = "") -> dict:
     out.update({"ticket": _ticket(job, nxt), "source": job["chunks"][nxt]["source"],
                 "para_count": job["chunks"][nxt]["para_count"],
                 "prev_tail": _tail(job["chunks"][nxt - 1]["source"]) if nxt else "",
-                "glossary": job["glossary"]})
+                "glossary": job["glossary"],
+                "next": f"把 source 译成 {job['target_lang']}，然后 "
+                        f"deliver(ticket={_ticket(job, nxt)}, text=译文)"})
     return out
 
 
