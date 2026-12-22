@@ -205,9 +205,6 @@ This repository is MIT-licensed (see `LICENSE`). It stands on other people's wor
 | [MCP Python SDK](https://github.com/modelcontextprotocol/python-sdk) (the `mcp` package, © Anthropic, PBC) | MIT | Runtime dependency. The server skeleton — `MCPServer` (`FastMCP`), the `@mcp.tool()` decorator, the stdio transport — comes from it |
 | Cherry Studio | no code used | Client only: the translation loop runs inside it and the server is mounted through its config store; the field names in the "context settings" section come from its UI and docs |
 
-What we did *not* do is worth stating too: no source files from the projects above are vendored into `server.py`; no GPL or AGPL code was copied; the chunking, QC, state machine and ticket protocol in `server.py` and `smoke_test.py` are this repository's own work.
-
-If an implementation from elsewhere is ever pulled in — even a dozen lines — the rule is: one provenance comment at the code, one row here as `file:line → source URL → licence`, and the licence text copied into `licenses/`. MIT only asks that the copyright notice and permission text be kept: as a dependency consumer we owe nothing extra, but the moment a snippet of SDK code is actually copied in, that notice has to travel with it.
 
 ## Roadmap
 
