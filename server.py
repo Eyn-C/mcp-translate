@@ -30,7 +30,7 @@ import json
 import os
 import re
 import time
-import uuid
+import unicodedata
 from pathlib import Path
 
 try:  # mcp >= 2
@@ -56,6 +56,33 @@ mcp = FastMCP("mcp-translate")
 def _jobs_dir() -> Path:
     JOBS_DIR.mkdir(parents=True, exist_ok=True)
     return JOBS_DIR
+
+
+def _slug(title: str, limit: int = 60) -> str:
+    """The book's own name becomes its identity: keep letters, digits and CJK,
+    turn everything else into a single dash. No random codes."""
+    t = unicodedata.normalize("NFKC", str(title or "")).strip()
+    out = []
+    for ch in t:
+        if ch in "'’`":
+            continue                      # keep "Arron's" -> "Arrons", not "Arron-s"
+        if ch.isalnum():
+            out.append(ch)
+        elif out and out[-1] != "-":
+            out.append("-")
+    slug = "".join(out).strip("-")[:limit].strip("-")
+    return slug or "untitled"
+
+
+def _free_job_id(title: str) -> str:
+    """`书名` for the first run, `书名-2`, `书名-3` for later runs of the same
+    name, so a file name stays readable."""
+    base = _slug(title)
+    n, cand = 1, base
+    while _job_path(cand).exists():
+        n += 1
+        cand = f"{base}-{n}"
+    return cand
 
 
 def _job_path(job_id: str) -> Path:
@@ -674,7 +701,7 @@ def open_job(title: str, source_text: str = "", source_path: str = "",
     chunks = build_chunks(text, chunk_chars)
     now = time.strftime("%Y-%m-%dT%H:%M:%S")
     job = {
-        "id": uuid.uuid4().hex[:10],
+        "id": _free_job_id(title),
         "title": title,
         "target_lang": target_lang,
         "style_guide": style_guide,
@@ -1165,11 +1192,12 @@ def _job_brief(job: dict) -> dict:
 def _job_by_ticket(ticket: str) -> tuple[dict | None, dict | None]:
     """Resolve a job from its ticket alone: the ticket is self-authenticating."""
     raw = str(ticket or "").strip()
-    if not re.fullmatch(r"[tT]?\d{1,6}\s*[.\-:]\s*[0-9a-fA-F]{10}", raw):
+    if not re.fullmatch(r"[tT]?\d{1,6}\s*[.\-:]\s*[0-9a-fA-F]{4,16}", raw):
         return None, {"ok": False, "error": "bad_ticket",
                       "detail": f"cannot read ticket {ticket!r}",
                       "hint": "call pull_chunk to get one"}
-    seq, sig = int(re.match(r"[tT]?(\d+)", raw).group(1)), raw.split(".")[-1].split(":")[-1].lower()[-10:]
+    seq = int(re.match(r"[tT]?(\d+)", raw).group(1))
+    sig = re.split(r"[.\-:]", raw)[-1].lower()
     for jf in sorted(_jobs_dir().glob("*.json")):
         try:
             data = json.loads(jf.read_text(encoding="utf-8"))
@@ -1190,17 +1218,18 @@ def _salt(job: dict) -> str:
 
 
 def _ticket(job: dict, seq: int) -> str:
-    """Opaque claim ticket for one chunk. The caller only ever copies it back,
-    so a chat client cannot mis-type job/seq/sha and land text in a wrong slot."""
+    """Opaque claim ticket for one chunk: the chunk number plus a short checksum.
+    The caller only ever copies it back, so a chat client cannot mis-type
+    job/seq/sha and land text in a wrong slot."""
     src = str(job["chunks"][seq]["source"])
     sig = hashlib.sha256(
-        f"{job['id']}|{seq}|{_sha(src)}|{_salt(job)}".encode()).hexdigest()[:10]
+        f"{job['id']}|{seq}|{_sha(src)}|{_salt(job)}".encode()).hexdigest()[:6]
     return f"t{seq:03d}.{sig}"
 
 
 def _parse_ticket(job: dict, ticket: str) -> tuple[int | None, dict | None]:
     raw = str(ticket or "").strip()
-    m = re.fullmatch(r"[tT]?(\d{1,6})\s*[.\-:]\s*([0-9a-fA-F]{10})", raw)
+    m = re.fullmatch(r"[tT]?(\d{1,6})\s*[.\-:]\s*([0-9a-fA-F]{4,16})", raw)
     total = len(job["chunks"])
     pending = _cursor(job)
     if not m:

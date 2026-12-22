@@ -555,7 +555,7 @@ def main():
     # R37: one pull -> one deliver -> the server hands the next chunk, no bookkeeping
     p37 = tool("pull_chunk", {"job_id": j37["job_id"]})
     assert p37["para_count"] == 1 and p37["progress"] == "0/3", p37
-    assert re.fullmatch(r"t000\.[0-9a-f]{10}", p37["ticket"]), p37["ticket"]
+    assert re.fullmatch(r"t000\.[0-9a-f]{6}", p37["ticket"]), p37["ticket"]
     d37 = tool("deliver", {"job_id": j37["job_id"], "ticket": p37["ticket"],
                            "text": "雾还没散，渡船就离了码头，船上四个乘客和一条没人认领的狗。"})
     assert d37["accepted"] is True and d37["progress"] == "1/3", d37
@@ -591,7 +591,7 @@ def main():
                             "chunk_chars": 100, "source_text": src37})
     p41 = tool("pull_chunk", {"job_id": j41["job_id"]})
     assert p41["para_count"] == 1 and p41["progress"] == "0/3", p41
-    assert re.fullmatch(r"t000\.[0-9a-f]{10}", p41["ticket"]), p41["ticket"]
+    assert re.fullmatch(r"t000\.[0-9a-f]{6}", p41["ticket"]), p41["ticket"]
     d41 = tool("deliver", {"ticket": p41["ticket"],
                            "text": "雾还没散，渡船就离了码头，船上是四个乘客和一条没人认领的狗。"})
     assert d41["accepted"] is True and d41["progress"] == "1/3", d41
@@ -687,6 +687,22 @@ def main():
     assert bad45["ok"] is False and bad45["error"] == "job_not_found", bad45
     assert any(k["title"] == "ticket-only" for k in bad45["known"]), bad45["known"]
     print("PASS R45 title resolves, unknown key lists jobs:", len(bad45["known"]))
+
+    # R47: the job's identity is its own name (slug of the title), not a random code
+    j47 = tool("open_job", {"title": "命名-测试", "target_lang": "zh-CN",
+                            "chunk_chars": 100,
+                            "source_text": "Only one paragraph here, short enough to be a single chunk."})
+    assert j47["job_id"] == "命名-测试", j47["job_id"]
+    t47 = tool("pull_chunk", {"job_id": "命名-测试"})
+    assert t47["title"] == "命名-测试" and t47["job_id"] == "命名-测试", t47
+    assert re.fullmatch(r"t000\.[0-9a-f]{6}", t47["ticket"]), t47["ticket"]
+    d47 = tool("deliver", {"ticket": t47["ticket"], "text": "这里只有一段，短到能独立成块。"})
+    assert d47["finished"] is True, d47
+    j47b = tool("open_job", {"title": "命名-测试", "target_lang": "zh-CN",
+                             "chunk_chars": 100,
+                             "source_text": "Only one paragraph here, short enough to be a single chunk."})
+    assert j47b["job_id"] == "命名-测试-2", j47b["job_id"]
+    print("PASS R47 identity is the title:", j47["job_id"], "->", j47b["job_id"])
 
     proc.terminate()
 
