@@ -119,7 +119,7 @@ Three rules keep a slot honest, and they exist because one real job broke them:
 
 ## Storage
 
-One JSON file per job under `%LOCALAPPDATA%\mcp-translate\jobs\` (plain JSON on purpose — open it and read it). Exports default to the user's real Documents folder, `Documents\Translations\` (resolved from the shell known folder, so a redirected Documents drive is honoured), and each finished job is written twice: `{job}-export.md` with a QC header and `{job}-export.txt` with nothing but the translation. The export result carries `paths` plus a ready-to-quote `message`; the server also prints that path back on the finishing tool call, so the address reaches the user without them hunting for it. Override the location with `MCP_TRANSLATE_EXPORTS`; override the state root with `MCP_TRANSLATE_HOME`.
+One JSON file per job under the platform's per-user data area — `%LOCALAPPDATA%\mcp-translate\jobs` on Windows, `~/Library/Application Support/mcp-translate/jobs` on macOS, `$XDG_DATA_HOME/mcp-translate/jobs` (`~/.local/share`) on Linux — plain JSON on purpose, so you can open it and read it. Exports default to the documents folder **that platform actually uses**, plus `Translations`: Windows reads the shell's known folder (a redirected `E:\My Documents` is honoured), macOS uses `~/Documents`, Linux follows `XDG_DOCUMENTS_DIR` from `user-dirs.dirs` (so a localized `~/文档` is honoured, not a hard-coded English name) and falls back to `~/Documents`, then `~`. Each finished job is written twice: `{job}-export.md` with a QC header and `{job}-export.txt` with nothing but the translation. The export result carries `paths` plus a ready-to-quote `message`; the server also prints that path back on the finishing tool call, so the address reaches the user without them hunting for it. Override the location with `MCP_TRANSLATE_EXPORTS`; override the state root with `MCP_TRANSLATE_HOME`.
 
 ## Install
 
@@ -187,7 +187,7 @@ Consistency is supposed to be a hard constraint enforced by a glossary. Hand tha
 ## Development
 
 ```bash
-python smoke_test.py   # end to end: stdio handshake + main flow + 83 regressions (R1-R83)
+python smoke_test.py   # end to end: stdio handshake + main flow + 84 regressions (R1-R84)
 ```
 
 Files: `server.py` (the MCP server), `smoke_test.py`, `pyproject.toml`, `LICENSE`, `readme-zh.md` (Chinese).

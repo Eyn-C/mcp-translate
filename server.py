@@ -20,8 +20,10 @@ Tools:
   export_job          export finished translation (md/txt)
   add_glossary        add/override glossary terms mid-job
 
-State: one JSON file per job under MCP_TRANSLATE_HOME
-(default %LOCALAPPDATA%\\mcp-translate\\jobs). Plain JSON on purpose: debuggable.
+State: one JSON file per job under MCP_TRANSLATE_HOME (default: the per-user
+data area of whatever OS runs it — %LOCALAPPDATA%\mcp-translate\jobs on
+Windows, ~/Library/Application Support/mcp-translate/jobs on macOS,
+$XDG_DATA_HOME/mcp-translate/jobs on Linux). Plain JSON on purpose: debuggable.
 """
 from __future__ import annotations
 
@@ -30,6 +32,7 @@ import hashlib
 import json
 import os
 import re
+import sys
 import threading
 import time
 import unicodedata
@@ -43,12 +46,27 @@ try:  # mcp >= 2
 except ImportError:  # mcp 1.x
     from mcp.server.fastmcp import FastMCP
 
+
+def _app_data_root(platform: str | None = None, home: Path | None = None,
+                   env: dict | None = None) -> Path:
+    """Per-user data area, the one each OS actually uses.
+
+    Windows %LOCALAPPDATA%, macOS ~/Library/Application Support, Linux
+    $XDG_DATA_HOME (~/.local/share). A tool installed by pip runs on all three,
+    so the state root cannot be hard-wired to one of them."""
+    platform = platform or sys.platform
+    home = Path(home) if home is not None else Path.home()
+    env = os.environ if env is None else env
+    if platform.startswith("win"):
+        return Path(env.get("LOCALAPPDATA") or home / "AppData" / "Local")
+    if platform == "darwin":
+        return home / "Library" / "Application Support"
+    return Path(env.get("XDG_DATA_HOME") or home / ".local" / "share")
+
+
 APP_HOME = Path(
-    os.environ.get(
-        "MCP_TRANSLATE_HOME",
-        Path(os.environ.get("LOCALAPPDATA", str(Path.home() / ".mcp-translate")))
-        / "mcp-translate",
-    )
+    os.environ.get("MCP_TRANSLATE_HOME")
+    or (_app_data_root() / "mcp-translate")
 )
 JOBS_DIR = APP_HOME / "jobs"
 # One glossary for the whole account, not one per job: a series is translated
@@ -100,34 +118,94 @@ def _apply_global_glossary(job_glossary: dict,
     return merged, overridden
 
 
-def _documents_dir() -> Path:
-    """The user's real Documents folder (it may be redirected, e.g. to E:\\My
-    Documents). Deliverables belong somewhere a human browses, never inside the
-    tool's own workspace."""
-    if os.name == "nt":
+def _win_documents() -> Path | None:
+    """Windows: the shell's Documents folder, which may be redirected to another
+    drive (E:\\My Documents). None when the registry is unreadable."""
+    try:
+        import winreg
+        with winreg.OpenKey(
+            winreg.HKEY_CURRENT_USER,
+            r"Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders",
+        ) as key:
+            val, _ = winreg.QueryValueEx(key, "Personal")
+        p = Path(os.path.expandvars(val))
+        return p if str(p).strip() else None
+    except (OSError, ImportError, ValueError):
+        return None
+
+
+def _xdg_documents(home: Path, env: dict) -> Path | None:
+    """Linux: XDG_DOCUMENTS_DIR from the environment or from user-dirs.dirs.
+
+    The file matters: on a localized desktop the folder is ~/文档, not
+    ~/Documents, and a hard-coded name would ship every book into a directory
+    the user never opens."""
+    raw = env.get("XDG_DOCUMENTS_DIR") or ""
+    if not raw:
+        cfg = Path(env.get("XDG_CONFIG_HOME") or home / ".config") / "user-dirs.dirs"
         try:
-            import winreg
-            with winreg.OpenKey(
-                winreg.HKEY_CURRENT_USER,
-                r"Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders",
-            ) as key:
-                val, _ = winreg.QueryValueEx(key, "Personal")
-            p = Path(os.path.expandvars(val))
-            if str(p).strip():
-                return p
-        except (OSError, ImportError, ValueError):
-            pass
-    return Path.home() / "Documents"
+            for line in cfg.read_text(encoding="utf-8", errors="replace").splitlines():
+                line = line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                key, val = line.split("=", 1)
+                if key.strip() == "XDG_DOCUMENTS_DIR":
+                    raw = val.strip().strip('"')
+                    break
+        except OSError:
+            return None
+    raw = raw.strip().strip('"')
+    if not raw:
+        return None
+    return Path(raw.replace("$HOME", str(home)).replace("${HOME}", str(home)))
 
 
-# Exports are the user-facing product: default to ~/Documents/Translations,
-# overridable with MCP_TRANSLATE_EXPORTS.
+def _documents_dir(platform: str | None = None, home: Path | None = None,
+                   env: dict | None = None) -> Path:
+    """The user's real Documents folder on this platform.
+
+    Deliverables belong somewhere a human browses, never inside the tool's own
+    workspace: Windows reads the shell folder (honours redirection), macOS uses
+    ~/Documents, Linux follows XDG (honours localization) and only falls back to
+    ~/Documents / ~ when the desktop says nothing."""
+    platform = platform or sys.platform
+    home = Path(home) if home is not None else Path.home()
+    env = os.environ if env is None else env
+    if platform.startswith("win"):
+        return _win_documents() or home / "Documents"
+    if platform == "darwin":
+        return home / "Documents"
+    xdg = _xdg_documents(home, env)
+    if xdg is not None and str(xdg).strip():
+        return xdg
+    docs = home / "Documents"
+    return docs if docs.is_dir() else home
+
+
+def _cherry_studio_files(platform: str | None = None, home: Path | None = None,
+                         env: dict | None = None) -> Path:
+    """Where Cherry Studio keeps chat attachments, per platform (Electron's
+    userData convention). Used only to enrich a 'file not found' reply."""
+    platform = platform or sys.platform
+    home = Path(home) if home is not None else Path.home()
+    env = os.environ if env is None else env
+    if platform.startswith("win"):
+        base = Path(env.get("APPDATA") or home / "AppData" / "Roaming")
+    elif platform == "darwin":
+        base = home / "Library" / "Application Support"
+    else:
+        base = Path(env.get("XDG_CONFIG_HOME") or home / ".config")
+    return base / "CherryStudio" / "Data" / "Files"
+
+
+# Exports are the user-facing product: default to <that platform's documents
+# folder>/Translations, overridable with MCP_TRANSLATE_EXPORTS.
 EXPORTS_DIR = Path(os.environ.get("MCP_TRANSLATE_EXPORTS")
                    or (_documents_dir() / "Translations"))
 
-import sys as _sys
 JOBS_DIR.mkdir(parents=True, exist_ok=True)
-print(f"[mcp-translate] home={APP_HOME} jobs={JOBS_DIR}", file=_sys.stderr, flush=True)
+print(f"[mcp-translate] home={APP_HOME} jobs={JOBS_DIR} exports={EXPORTS_DIR}",
+      file=sys.stderr, flush=True)
 
 mcp = FastMCP("mcp-translate")
 
@@ -1474,7 +1552,7 @@ def _integrity(job: dict) -> dict:
 def _recent_source_files(limit: int = 8) -> list[dict]:
     """Recent chat attachments, so a client never has to invent a path. Only used
     to enrich a 'file not found' reply."""
-    base = Path(os.environ.get("APPDATA", "")) / "CherryStudio" / "Data" / "Files"
+    base = _cherry_studio_files()
     if not base.exists():
         return []
     out = []

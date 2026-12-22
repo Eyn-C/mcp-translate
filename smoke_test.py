@@ -1354,6 +1354,36 @@ def main():
     assert d83c["accepted"] is True, d83c
     print("PASS R83 a wrong-span delivery is refused at the door")
 
+    # R84: paths follow the platform, not the machine that happened to build it —
+    # state under XDG / Application Support / LOCALAPPDATA, deliverables under the
+    # documents folder each desktop actually uses (localized on Linux)
+    os.environ.setdefault("MCP_TRANSLATE_HOME", str(Path(TMP) / "state"))
+    sys.path.insert(0, str(HOME))
+    import server as srv
+    h = Path(TMP) / "home"
+    (h / "Documents").mkdir(parents=True, exist_ok=True)
+    assert srv._app_data_root("linux", h, {}) == h / ".local" / "share"
+    assert srv._app_data_root("linux", h, {"XDG_DATA_HOME": str(h / "xdg")}) == h / "xdg"
+    assert srv._app_data_root("darwin", h, {}) == h / "Library" / "Application Support"
+    assert srv._app_data_root("win32", h, {"LOCALAPPDATA": str(h / "local")}) == h / "local"
+    (h / ".config").mkdir(parents=True, exist_ok=True)
+    (h / ".config" / "user-dirs.dirs").write_text(
+        'XDG_DOCUMENTS_DIR="$HOME/文档"\n', encoding="utf-8")
+    assert srv._documents_dir("linux", h, {}) == h / "文档"      # localized, XDG wins
+    (h / ".config" / "user-dirs.dirs").write_text("# unset\n", encoding="utf-8")
+    assert srv._documents_dir("linux", h, {}) == h / "Documents"
+    h84 = Path(TMP) / "home-empty"
+    h84.mkdir()
+    assert srv._documents_dir("linux", h84, {}) == h84          # no Documents: home
+    assert srv._documents_dir("darwin", h, {}) == h / "Documents"
+    assert srv._cherry_studio_files("darwin", h, {}) == (
+        h / "Library" / "Application Support" / "CherryStudio" / "Data" / "Files")
+    assert srv._cherry_studio_files("linux", h, {}) == (
+        h / ".config" / "CherryStudio" / "Data" / "Files")
+    assert srv._cherry_studio_files("win32", h, {"APPDATA": str(h / "Roaming")}) == (
+        h / "Roaming" / "CherryStudio" / "Data" / "Files")
+    print("PASS R84 state and output paths follow the platform")
+
     proc.terminate()
 
     print("SMOKE PASS")

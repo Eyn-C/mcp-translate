@@ -124,7 +124,7 @@ error 级 findings **不落盘**：被拒的译文直接丢掉（只把 kinds、
 
 ## 存储
 
-`%LOCALAPPDATA%\mcp-translate\jobs\` 下每 job 一个 JSON（故意用纯 JSON，便于直接打开调试）；导出默认落在用户真正的「文档」目录下的 `Translations\`（读系统的已知文件夹，文档被重定向到别的盘也跟着走），跑完的书一次写两份：`{job}-export.md`（带质检头）和 `{job}-export.txt`（纯译文）。导出结果里带 `paths` 和一句可直接复述的 `message`，收尾那次工具回执也会把地址带回去——地址是回答的一部分，不需要用户自己去翻目录。位置可用 `MCP_TRANSLATE_EXPORTS` 覆盖；状态根目录用 `MCP_TRANSLATE_HOME`。
+状态目录跟着平台走：Windows 在 `%LOCALAPPDATA%\mcp-translate\jobs`，macOS 在 `~/Library/Application Support/mcp-translate/jobs`，Linux 在 `$XDG_DATA_HOME/mcp-translate/jobs`（即 `~/.local/share`），每 job 一个纯 JSON（故意如此，便于直接打开调试）。导出默认落在**当前系统真正用的那个「文档」目录**下的 `Translations`：Windows 读 shell 的已知文件夹（文档被重定向到 `E:\My Documents` 也跟着走），macOS 用 `~/Documents`，Linux 先读 `user-dirs.dirs` 里的 `XDG_DOCUMENTS_DIR`（所以中文桌面会落到 `~/文档`，而不是一个硬编码的英文名），没有就退到 `~/Documents`、再退到 `~`。跑完的书一次写两份：`{job}-export.md`（带质检头）和 `{job}-export.txt`（纯译文）。导出结果里带 `paths` 和一句可直接复述的 `message`，收尾那次工具回执也会把地址带回去——地址是回答的一部分，不需要用户自己去翻目录。位置可用 `MCP_TRANSLATE_EXPORTS` 覆盖；状态根目录用 `MCP_TRANSLATE_HOME`。
 
 ## 安装
 
@@ -213,7 +213,7 @@ deliver(ticket, 译文)         ← 程序清洗 + QC + 决定下一步
 ## 开发
 
 ```bash
-python smoke_test.py   # 端到端：stdio 握手 + 主流程 + 83 条回归（R1–R83）
+python smoke_test.py   # 端到端：stdio 握手 + 主流程 + 84 条回归（R1–R84）
 ```
 
 文件：`server.py`（MCP server）、`smoke_test.py`、`pyproject.toml`、`LICENSE`、`readme.md`（英文）。
