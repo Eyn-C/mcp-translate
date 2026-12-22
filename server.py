@@ -412,9 +412,14 @@ def _qc(src_paras: list[str], trans: str, glossary: dict, target_lang: str) -> l
             })
     for term, tgt in glossary.items():
         if _contains_term(src_joined, term) and not _contains_term(trans, str(tgt)):
+            # point at the paragraphs that need the term so a chat client can repair
+            # one paragraph with patch_chunk instead of regenerating the whole chunk
+            where = [i for i, p in enumerate(src_paras) if _contains_term(p, term)]
             findings.append({
                 "level": "error", "kind": "glossary_miss",
                 "detail": f"term {term!r} appears in source but {tgt!r} missing from translation",
+                "term": term, "expected": str(tgt), "para_index": where,
+                "repair": "patch_chunk(seq, para_index, text) on the paragraphs above",
             })
     src_nws = len(_SPACE.sub("", src_joined))
     tr_nws = len(_SPACE.sub("", trans))

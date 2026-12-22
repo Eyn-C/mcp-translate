@@ -522,6 +522,24 @@ def main():
     assert bad35["ok"] is False and "para_index" in bad35["error"], bad35
     print("PASS R35 patch paragraph keeps integrity:", p35["status"])
 
+    # R36: a glossary miss points at the paragraph, so repair costs one paragraph
+    j36 = tool("open_job", {"title": "gloss-locate", "target_lang": "zh-CN", "chunk_chars": 100,
+                            "glossary": {"Arron": "亚伦"},
+                            "source_text":
+                            "Arron walked the whole ridge line before the sun came up, alone.\n\n"
+                            "Nobody in the village had ever seen him come back that early.\n\n"
+                            "He said only that the road was clear."})
+    c36 = tool("next_chunk", {"job_id": j36["job_id"]})
+    s36 = raw("submit_translation", {"job_id": j36["job_id"], "frame": c36["frame"],
+                                     "text": "太阳升起前，他独自走完了整条山脊。"})
+    miss36 = [f for f in s36["findings"] if f["kind"] == "glossary_miss"]
+    assert miss36 and miss36[0]["para_index"] == [0], s36["findings"]
+    assert miss36[0]["expected"] == "亚伦", miss36[0]
+    fix36 = tool("patch_chunk", {"job_id": j36["job_id"], "seq": 0, "para_index": 0,
+                                 "text": "太阳升起前，亚伦独自走完了整条山脊。"})
+    assert fix36["status"] == "ok", fix36
+    print("PASS R36 glossary miss locates paragraph:", miss36[0]["para_index"])
+
     proc.terminate()
     print("SMOKE PASS")
 
