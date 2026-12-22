@@ -847,6 +847,29 @@ def main():
     assert d54.get("accepted") is True and d54.get("status") == "ok", d54
     print("PASS R54 possessive term accepts the base rendering")
 
+    # R55: pause_every ends the turn so the client can start the next one with an
+    # empty context — a tool loop otherwise lives in one assistant message the
+    # client can never trim
+    src55 = "\n\n".join(["The harbour bell rang once at midnight and then fell silent "
+                         "for the rest of the night, while the watch changed twice.",
+                         "By morning the fog had taken the whole bay, and nobody could "
+                         "say where the boat had gone or who had rung the bell.",
+                         "The captain wrote it down anyway, because a thing unrecorded "
+                         "is a thing that did not happen, or so he said."])
+    j55 = tool("open_job", {"title": "pause-turn", "source_text": src55,
+                            "chunk_chars": 100, "pause_every": 2})
+    p55 = tool("pull_chunk", {"job_id": j55["job_id"]})
+    d55a = tool("deliver", {"ticket": p55["ticket"],
+                            "text": "午夜的港口钟响了一声，随后整夜再无声息，换了两班岗。"})
+    assert d55a.get("paused") is not True and d55a.get("ticket"), d55a
+    d55b = tool("deliver", {"ticket": d55a["ticket"],
+                            "text": "天亮时雾吞了整个海湾，没人说得清船去了哪，钟是谁敲的。"})
+    assert d55b.get("paused") is True and "ticket" not in d55b, d55b
+    assert "继续" in d55b.get("message", ""), d55b
+    p55b = tool("pull_chunk", {"job_id": j55["job_id"]})
+    assert p55b.get("ticket") and p55b["progress"] == "2/3", p55b
+    print("PASS R55 pause_every ends the turn:", d55b["progress"])
+
     proc.terminate()
 
     print("SMOKE PASS")

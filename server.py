@@ -803,9 +803,13 @@ def _recent_source_files(limit: int = 8) -> list[dict]:
     return out
 
 
-def _resume_job(data: dict, glossary: dict | None = None, note: str = "") -> dict:
+def _resume_job(data: dict, glossary: dict | None = None, note: str = "",
+                pause_every: int = 0) -> dict:
     """Make `data` the current job (optionally merging glossary) and describe it."""
     merged: list[str] = []
+    if pause_every > 0 and int(data.get("pause_every") or 0) != pause_every:
+        data["pause_every"] = int(pause_every)
+        _write(data)
     if glossary:
         incoming = {str(k): str(v) for k, v in glossary.items() if str(k).strip()}
         merged = [k for k, v in incoming.items()
@@ -835,7 +839,7 @@ def open_job(title: str, source_text: str = "", source_path: str = "",
              target_lang: str = "zh-CN", style_guide: str = "",
              glossary: dict | None = None, chunk_chars: int = 10000,
              auto_export: bool = True, force: bool = False,
-             context_mode: str = "lean") -> dict:
+             context_mode: str = "lean", pause_every: int = 0) -> dict:
     """Open (or resume) a translation job. Provide source_text OR source_path.
     Chunks the source at paragraph boundaries server-side (default 4000 chars:
     fewer round trips on a long book). Identity is the SOURCE: if an unfinished
@@ -856,7 +860,9 @@ def open_job(title: str, source_text: str = "", source_path: str = "",
             except (OSError, ValueError):
                 continue
             if data.get("title") == title and _cursor(data) is not None:
-                return _resume_job(data, glossary, note="unfinished job with same title resumed")
+                return _resume_job(data, glossary,
+                                   note="unfinished job with same title resumed",
+                                   pause_every=pause_every)
         known = [{"job_id": j["id"], "title": j.get("title"), "done": len(_submitted(j)),
                   "chunks": len(j["chunks"])} for j in _all_jobs()
                  if _cursor(j) is not None]
@@ -901,7 +907,8 @@ def open_job(title: str, source_text: str = "", source_path: str = "",
                             "or open_job(..., force=true) to start a fresh pass"}
         return _resume_job(data, glossary,
                            note="unfinished job for this same source resumed "
-                                f"(stored title: {data.get('title')!r})")
+                                f"(stored title: {data.get('title')!r})",
+                           pause_every=pause_every)
 
     chunks = build_chunks(text, chunk_chars)
     now = time.strftime("%Y-%m-%dT%H:%M:%S")
@@ -917,6 +924,8 @@ def open_job(title: str, source_text: str = "", source_path: str = "",
         "chunk_chars": chunk_chars,
         "context_mode": context_mode if context_mode in ("lean", "full") else "lean",
         "auto_export": bool(auto_export),
+        "pause_every": max(0, int(pause_every)),
+        "since_pause": 0,
         "created": now,
         "done": False,
         "chunks": [{"index": i, "source": "\n\n".join(paras),
@@ -1715,6 +1724,7 @@ def deliver(job_id: str = "", ticket: str = "", text: str = "") -> dict:
         dup.update(_next_prompt(job))
         return dup
     attempts = int(prev.get("attempts", 0)) + 1
+    job["since_pause"] = int(job.get("since_pause", 0)) + 1
     job["translations"][str(seq)] = {
         "text": norm, "status": level, "findings": findings, "attempts": attempts,
         "verified": True, "chunk_sha": _sha(chunk["source"]), "text_sha": _sha(norm),
@@ -1749,6 +1759,18 @@ def deliver(job_id: str = "", ticket: str = "", text: str = "") -> dict:
         out["finished"] = True
         if job.get("auto_export", True):
             out["export"] = _export_both(job)
+        return out
+    every = int(job.get("pause_every") or 0)
+    if every and int(job.get("since_pause", 0)) >= every:
+        # A chat turn is one assistant message holding every tool round-trip, so
+        # the client cannot trim it: the only way to keep the prompt small is to
+        # end the turn. The server stops the loop here and the user's next word
+        # opens a fresh, empty context.
+        job["since_pause"] = 0
+        _write(job)
+        out["paused"] = True
+        out["message"] = (f"已交 {len(_submitted(job))}/{total} 块，本轮先到这里。"
+                          f"请只回一句「继续」，我会接着翻下一块。")
         return out
     out.update({"ticket": _ticket(job, nxt), "source": job["chunks"][nxt]["source"],
                 "para_count": job["chunks"][nxt]["para_count"],
