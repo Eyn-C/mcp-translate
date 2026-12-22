@@ -75,15 +75,25 @@ def _write_global_glossary(terms: dict) -> None:
     os.replace(tmp, GLOSSARY_FILE)
 
 
-def _apply_global_glossary(job_glossary: dict) -> tuple[dict, list[dict]]:
+def _apply_global_glossary(job_glossary: dict,
+                           shadow: dict | None = None) -> tuple[dict, list[dict]]:
     """Fold the account-wide glossary over a job's own, global taking priority.
+
+    `shadow` holds terms this one book renders differently on purpose — "Ram" is
+    a pickup in the first volume and a ram in the second. A shadowed term keeps
+    the job's value: inside the book the local rendering stays absolute, the
+    series default is only what a book gets when it says nothing.
 
     Returns (merged, overridden) where `overridden` names the terms the contract
     changed, so open_job can say out loud that 阿伦 was replaced by 亚伦 instead
     of silently handing back a different dictionary than the one asked for."""
     merged = dict(job_glossary or {})
+    shadow = shadow or {}
     overridden = []
     for term, tgt in _global_glossary().items():
+        if term in shadow:
+            merged.setdefault(term, shadow[term])
+            continue
         if merged.get(term) not in (None, tgt):
             overridden.append({"term": term, "asked": merged[term], "using": tgt})
         merged[term] = tgt
@@ -580,11 +590,125 @@ def _learn_names(job: dict, idx: int, trans: str) -> dict:
     return {"learned": learned, "confirmed": confirmed}
 
 
+
+def _qc_with_repair(job: dict, idx: int, src_paras: list[str], trans: str,
+                    soft: set[str] | None = None):
+    """QC, then let the server fix term misses itself before rejecting the chunk.
+
+    Only `glossary_miss` errors are repaired; paragraph misalignment and residue
+    are the model's problem. The returned text is what gets stored, so the repair
+    is part of the record, not a filter applied on the way out."""
+    glossary = job.get("glossary") or {}
+    findings = _qc(src_paras, trans, glossary, job["target_lang"], soft)
+    if not any(f["kind"] == "glossary_miss" and f["level"] == "error" for f in findings):
+        return trans, findings, []
+    fixed, repaired = _repair_misses(job, idx, trans, findings)
+    if not repaired:
+        return trans, findings, []
+    return fixed, _qc(src_paras, fixed, glossary, job["target_lang"], soft), repaired
+
 def _soft_terms(job: dict) -> set[str]:
     """Renderings the server guessed in one chunk: warn, never block, until a
-    second chunk confirms them."""
+    second chunk confirms them. This is about confidence, not about what kind of
+    word it is — a person, a place and a pickup truck all follow the same rule."""
     origin = job.get("glossary_origin") or {}
     return {t for t, o in origin.items() if o == "learned"}
+
+
+# ------------------------------------------------------- repairing a term miss
+#
+# Every term is a hard constraint, whatever it names: a novel that calls the same
+# pickup 福特 once and 福特征服者 the next page reads badly. What must not be hard
+# is the *failure mode* — rejecting a whole 10k-char chunk over one word costs a
+# full regeneration, so the server first tries to fix the miss itself.
+
+def _count_term(text: str, term: str) -> int:
+    if not term:
+        return 0
+    t, hay = term.lower(), (text or "").lower()
+    if _LATIN_WORD.search(t):
+        return len(re.findall(r"(?<![a-z0-9])" + re.escape(t) + r"(?![a-z0-9])", hay))
+    return hay.count(t)
+
+
+def _swap_latin(trans: str, term: str, tgt: str) -> tuple[str, int]:
+    """Replace a term the translation left in latin with its rendering. Word
+    boundaries only, and never inside a url or a mail-ish token."""
+    if not re.search(r"[A-Za-z]", term or ""):
+        return trans, 0
+    pat = re.compile(r"(?<![A-Za-z0-9])" + re.escape(term) + r"(?:['\u2019]s)?(?![A-Za-z0-9])",
+                     re.IGNORECASE)
+    out, last, n = [], 0, 0
+    for m in pat.finditer(trans):
+        # `\w` would also match Chinese, so a term glued straight to CJK
+        # ("开Ford") must still count as a standalone word. Only a latin run, a
+        # url or a dotted/deep path marks the term as part of something bigger.
+        before = trans[max(0, m.start() - 16):m.start()]
+        after = trans[m.end():m.end() + 4]
+        if (re.search(r"(https?://|www\.|[A-Za-z0-9_@/.-]$)", before, re.IGNORECASE)
+                or after[:1] in (".", "/", "-", "_")):
+            continue
+        out.append(trans[last:m.start()])
+        out.append(tgt)
+        last = m.end()
+        n += 1
+    if not n:
+        return trans, 0
+    out.append(trans[last:])
+    return "".join(out), n
+
+
+def _swap_alias(job: dict, idx: int, trans: str, term: str, tgt: str) -> tuple[str, int, str]:
+    """Rewrite the other Chinese spelling this chunk used for the same term.
+
+    Aliases already learned for this term are applied directly. Otherwise the
+    chunk's own translation is searched for a name-like CJK string that repeats
+    exactly as often as the term does in the source — the same evidence the
+    learner uses — and only when that candidate is unique.
+    """
+    known = (job.get("glossary_aliases") or {}).get(term) or []
+    for alias in known:
+        if alias and alias in trans and alias != tgt:
+            return trans.replace(alias, tgt), trans.count(alias), alias
+    src = job["chunks"][idx]["source"]
+    want = _count_term(src, term)
+    if want < 2:
+        return trans, 0, ""
+    counts, _first = _cjk_counts(trans)
+    cands = [t for t, c in counts.items()
+             if c == want and _name_like(t) and t != tgt
+             and tgt not in t and t not in tgt]
+    cands = [t for t in cands if not any(t != o and t in o for o in cands)]
+    if len(cands) != 1:
+        return trans, 0, ""
+    alias = cands[0]
+    return trans.replace(alias, tgt), trans.count(alias), alias
+
+
+def _repair_misses(job: dict, idx: int, trans: str, findings: list[dict]) -> tuple[str, list[dict]]:
+    """Try to satisfy the term misses mechanically before asking the model for a
+    rewrite. Returns the (possibly edited) text and what was changed, so the
+    receipt can say exactly what the server touched."""
+    fixed: list[dict] = []
+    for f in findings:
+        if f.get("kind") != "glossary_miss" or f.get("level") != "error":
+            continue
+        term, tgt = str(f.get("term") or ""), str(f.get("expected") or "")
+        if not term or not tgt:
+            continue
+        new, n = _swap_latin(trans, term, tgt)
+        if n:
+            trans = new
+            fixed.append({"term": term, "via": "latin", "count": n})
+            continue
+        new, n, alias = _swap_alias(job, idx, trans, term, tgt)
+        if n:
+            trans = new
+            aliases = job.setdefault("glossary_aliases", {}).setdefault(term, [])
+            if alias and alias not in aliases:
+                aliases.append(alias)
+            fixed.append({"term": term, "via": "alias", "from": alias, "count": n})
+    return trans, fixed
 
 
 def _promote_learned(job: dict) -> dict:
@@ -597,6 +721,7 @@ def _promote_learned(job: dict) -> dict:
         return {"promoted": [], "kept": [], "skipped": []}
     drifting = {d["term"] for d in _consistency(job)["drift"]}
     mined = {c["name"] for c in _name_candidates(job["chunks"], {})}
+    shadowed = job.get("glossary_shadow") or {}
     terms = _global_glossary()
     promoted, kept, skipped = [], [], []
     for term, tgt in g.items():
@@ -607,6 +732,10 @@ def _promote_learned(job: dict) -> dict:
             continue
         if term in drifting:
             skipped.append({"term": term, "book": tgt, "why": "drifted in this book"})
+            continue
+        if term in shadowed:
+            skipped.append({"term": term, "book": tgt,
+                            "why": "book-specific, the series keeps its own rendering"})
             continue
         if term not in mined:
             kept.append(term)         # appears too rarely to carry over
@@ -1122,6 +1251,10 @@ def _resume_job(data: dict, glossary: dict | None = None, note: str = "",
         _write(data)
     if glossary:
         incoming = {str(k): str(v) for k, v in glossary.items() if str(k).strip()}
+        # the caller's seed has already had the account glossary folded in, so a
+        # term this book renders differently must not be dragged back by it
+        shadow = data.get("glossary_shadow") or {}
+        incoming = {k: v for k, v in incoming.items() if k not in shadow}
         merged = [k for k, v in incoming.items()
                   if (data.get("glossary") or {}).get(k) != v]
         if merged:
@@ -1132,7 +1265,8 @@ def _resume_job(data: dict, glossary: dict | None = None, note: str = "",
             _write(data)
     # a resumed job picks up renames agreed after it was opened ("second volume
     # keeps inheriting the series' names"), so the contract never goes stale
-    fixed, overridden = _apply_global_glossary(data.get("glossary") or {})
+    fixed, overridden = _apply_global_glossary(
+        data.get("glossary") or {}, data.get("glossary_shadow"))
     if overridden or fixed != (data.get("glossary") or {}):
         changed = [k for k, v in fixed.items() if (data.get("glossary") or {}).get(k) != v]
         data["glossary"] = fixed
@@ -1376,8 +1510,8 @@ def submit_translation(job_id: str, chunk_index: int = -1, text: str = "",
                         "again and translate the chunk it returns"}
 
     paras_src = _paragraphs(job["chunks"][chunk_index]["source"])
-    findings = _qc(paras_src, text, job["glossary"], job["target_lang"],
-                   _soft_terms(job))
+    text, findings, repaired = _qc_with_repair(
+        job, chunk_index, paras_src, text, _soft_terms(job))
     level = "error" if any(f["level"] == "error" for f in findings) else (
         "warn" if findings else "ok")
     prev = job["translations"].get(str(chunk_index)) or {}
@@ -1389,6 +1523,7 @@ def submit_translation(job_id: str, chunk_index: int = -1, text: str = "",
         "frame": frame or _frame(job, chunk_index),
         "at": time.strftime("%Y-%m-%dT%H:%M:%S"),
         "attempt_log": _log_attempt(prev, level, findings, None),
+        **({"repaired": repaired} if repaired else {}),
     }
     picked = (_learn_names(job, chunk_index, text) if level != "error"
               else {"learned": [], "confirmed": []})
@@ -1398,6 +1533,8 @@ def submit_translation(job_id: str, chunk_index: int = -1, text: str = "",
            "attempts": attempts, "verified": bool(chunk_sha.strip()),
            "chunk_index": chunk_index, "chunk_sha": expected_sha,
            "next_index": nxt, "finished": nxt is None}
+    if repaired:
+        out["repaired"] = repaired
     if picked["learned"] or picked["confirmed"]:
         out["glossary_learned"] = picked["learned"]
         out["glossary_confirmed"] = picked["confirmed"]
@@ -1436,8 +1573,9 @@ def submit_frames(job_id: str, frames: list) -> dict:
         if not text or not str(text).strip():
             rejected.append({"seq": seq, "error": "text is empty"})
             continue
-        findings = _qc(_paragraphs(job["chunks"][seq]["source"]), str(text),
-                       job["glossary"], job["target_lang"], _soft_terms(job))
+        text, findings, repaired = _qc_with_repair(
+            job, seq, _paragraphs(job["chunks"][seq]["source"]), str(text),
+            _soft_terms(job))
         level = "error" if any(f["level"] == "error" for f in findings) else (
             "warn" if findings else "ok")
         prev = job["translations"].get(str(seq)) or {}
@@ -1450,7 +1588,8 @@ def submit_frames(job_id: str, frames: list) -> dict:
         }
         if level != "error":
             _learn_names(job, seq, str(text))
-        accepted.append({"seq": seq, "status": level})
+        accepted.append({"seq": seq, "status": level,
+                         **({"repaired": repaired} if repaired else {})})
     if accepted:
         _write(job)
     cursor = _cursor(job)
@@ -1526,13 +1665,15 @@ def patch_chunk(job_id: str, seq: int, para_index: int, text: str) -> dict:
                 "paragraphs": len(paras)}
     paras[para_index] = str(text).strip()
     new_text = "\n\n".join(paras)
-    findings = _qc(_paragraphs(job["chunks"][seq]["source"]), new_text,
-                   job["glossary"], job["target_lang"], _soft_terms(job))
+    new_text, findings, repaired = _qc_with_repair(
+        job, seq, _paragraphs(job["chunks"][seq]["source"]), new_text,
+        _soft_terms(job))
     level = "error" if any(f["level"] == "error" for f in findings) else (
         "warn" if findings else "ok")
     rec.update({"text": new_text, "status": level, "findings": findings,
                 "text_sha": _sha(new_text), "patched": True,
-                "at": time.strftime("%Y-%m-%dT%H:%M:%S")})
+                "at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                **({"repaired": repaired} if repaired else {})})
     _write(job)
     out = {"ok": True, "ack": True, "seq": seq, "para_index": para_index,
            "status": level, "findings": findings,
@@ -1673,6 +1814,8 @@ def _export(job: dict, out_path: str = "", fmt: str = "md") -> dict:
     integ = _integrity(job)
     unverified = [i for i in _submitted(job)
                   if job["translations"][str(i)].get("verified") is False]
+    repaired_total = sum(len(job["translations"][str(i)].get("repaired") or [])
+                         for i in _submitted(job))
     holes = _compact(missing + _deferred(job))
     if fmt == "md":
         body = f"# {job['title']}\n\n> exported {time.strftime('%Y-%m-%d %H:%M:%S')}; " \
@@ -1685,6 +1828,7 @@ def _export(job: dict, out_path: str = "", fmt: str = "md") -> dict:
                (f"; glossary drift in chunks {_compact(cons['drift_chunks'])}" if not cons["clean"] else "") + \
                (f"; thin name coverage in {len(cons['weak_chunks'])} chunks" if cons["weak_coverage"] else "") + \
                (f"; untranslated latin in {len(cons['stray_chunks'])} chunks" if cons["stray_chunks"] else "") + \
+               (f"; {repaired_total} term repairs applied server-side" if repaired_total else "") + \
                "\n\n" + body
     out = Path(out_path) if out_path else EXPORTS_DIR / f"{job['id']}-export.{fmt}"
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -2093,8 +2237,8 @@ def deliver(job_id: str = "", ticket: str = "", text: str = "") -> dict:
         return {"ok": False, "error": "text is empty", "ticket": ticket,
                 "hint": "send the translation itself, not a description of it"}
     src_paras = _paragraphs(chunk["source"])
-    findings = _qc(src_paras, norm, job["glossary"], job["target_lang"],
-                   _soft_terms(job))
+    norm, findings, repaired = _qc_with_repair(job, seq, src_paras, norm,
+                                               _soft_terms(job))
     level = "error" if any(f["level"] == "error" for f in findings) else (
         "warn" if findings else "ok")
     prev = job["translations"].get(str(seq)) or {}
@@ -2114,6 +2258,7 @@ def deliver(job_id: str = "", ticket: str = "", text: str = "") -> dict:
         "frame": _frame(job, seq),
         "at": time.strftime("%Y-%m-%dT%H:%M:%S"),
         "attempt_log": _log_attempt(prev, level, findings, secs),
+        **({"repaired": repaired} if repaired else {}),
     }
     picked = (_learn_names(job, seq, norm) if level != "error"
               else {"learned": [], "confirmed": []})
@@ -2141,6 +2286,8 @@ def deliver(job_id: str = "", ticket: str = "", text: str = "") -> dict:
            "progress": f"{len(_submitted(job))}/{total}"}
     if findings:
         out["findings"] = findings
+    if repaired:
+        out["repaired"] = repaired      # what the server fixed instead of asking
     if picked["learned"] or picked["confirmed"]:
         out["glossary_learned"] = picked["learned"]      # recorded, now enforced
         if picked["confirmed"]:
@@ -2311,10 +2458,12 @@ def glossary_lookup(job_id: str = "", text: str = "") -> dict:
 
 @mcp.tool()
 @_serialized("job_id")
-def add_glossary(job_id: str, pairs: dict) -> dict:
+def add_glossary(job_id: str, pairs: dict, job_only: bool = False) -> dict:
     """Add or override glossary terms (source -> target). A term already fixed by
     the account-wide glossary cannot be re-rendered differently here: the call
-    comes back rejected and names the rendering to use."""
+    comes back rejected and names the rendering to use — unless `job_only` is
+    set, which says "inside this book the word means something else", shadowing
+    the series default for this job only."""
     job, err = _job(job_id)
     if err:
         return err
@@ -2322,8 +2471,14 @@ def add_glossary(job_id: str, pairs: dict) -> dict:
     if not clean:
         return {"ok": False, "error": "pairs is empty"}
     contract = _global_glossary()
-    clashes = [{"term": k, "asked": v, "using": contract[k]}
-               for k, v in clean.items() if k in contract and contract[k] != v]
+    if job_only:
+        shadow = job.setdefault("glossary_shadow", {})
+        for k, v in clean.items():
+            if k in contract and contract[k] != v:
+                shadow[k] = v
+    clashes = [] if job_only else [
+        {"term": k, "asked": v, "using": contract[k]}
+        for k, v in clean.items() if k in contract and contract[k] != v]
     if clashes:
         return {"ok": False, "error": "conflicts with the account glossary",
                 "conflicts": clashes,
@@ -2334,8 +2489,14 @@ def add_glossary(job_id: str, pairs: dict) -> dict:
         {k: time.strftime("%Y-%m-%dT%H:%M:%S") for k in clean})
     job["glossary_rev"] = int(job.get("glossary_rev", 0)) + 1
     _write(job)
-    return {"ok": True, "glossary_size": len(job["glossary"]), "added": sorted(clean),
-            "glossary_rev": job["glossary_rev"]}
+    out = {"ok": True, "glossary_size": len(job["glossary"]), "added": sorted(clean),
+           "glossary_rev": job["glossary_rev"]}
+    if job.get("glossary_shadow"):
+        out["glossary_shadow"] = job["glossary_shadow"]
+    if job_only:
+        out["note"] = ("shadowed for this job only; every other book keeps the "
+                       "account-wide rendering")
+    return out
 
 
 @mcp.tool()
@@ -2360,9 +2521,10 @@ def remember_glossary(job_id: str = "", overrides: dict | None = None) -> dict:
 
     terms = _global_glossary()
     added, changed = [], []
+    shadowed = (job.get("glossary_shadow") or {}) if job else {}
     for k, v in ((job.get("glossary") or {}) if job else {}).items():
         k, v = str(k), str(v)
-        if not k.strip():
+        if not k.strip() or k in shadowed:
             continue
         if k not in terms:
             terms[k] = v
@@ -2387,7 +2549,8 @@ def remember_glossary(job_id: str = "", overrides: dict | None = None) -> dict:
     for data in _all_jobs():
         if _cursor(data) is None and not _submitted(data):
             continue
-        fixed, overridden = _apply_global_glossary(data.get("glossary") or {})
+        fixed, overridden = _apply_global_glossary(
+            data.get("glossary") or {}, data.get("glossary_shadow"))
         if not overridden:
             continue
         data["glossary"] = fixed

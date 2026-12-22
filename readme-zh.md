@@ -33,7 +33,7 @@
 | `check_consistency` | 跨块审计每个术语：列出源文含该词、但译文用了别的译法的块（含"术语是后补的、前面块早于它"的情况） |
 | `export_job` | 导出成品（md/txt），并报告缺失块、QC 未过块与术语漂移 |
 | `rechunk` | 中途给**未翻译的尾部**换块大小（如 4000→10000）：`from_seq` 之前的译文原样保留，源文校验为逐字节一致，只移动切分点 |
-| `add_glossary` | 中途补术语。与账户级术语表冲突的译法会被拒绝，并直接告诉你要用哪个 |
+| `add_glossary` | 中途补术语。与账户级术语表冲突的译法会被拒绝，并直接告诉你要用哪个；`job_only=true` 则只在本 job 遮蔽系列默认值（书内以本地为准，不影响别的书） |
 | `remember_glossary` | 把某个 job 的术语表提升为**账户级**术语表（写 `glossary.json`），同一系列下一本自动继承；`overrides={"Arron":"亚伦"}` 一次改掉全系列的译法，并把仍在翻的 job 重新指向新译法 |
 | `glossary_lookup` | 查字典：给 `text` 返回该段文字应使用的译名；不给则返回全表（前 300 条）。每块只下发**本块涉及**的术语切片，其余按需查询 |
 
@@ -50,19 +50,21 @@
 - **优先级最高**：`open_job` 拿到的术语表是「别的 job 的表 → 你这次传入的表 → 全局表」，全局表最后覆盖，所以第二集即使自己把 `Arron` 写成"阿伦"，服务端也会改回"亚伦"，并在回执的 `glossary_overridden_by_global` 里点名（`{"term":"Arron","asked":"阿伦","using":"亚伦"}`）。
 - **续跑也吃新值**：`_resume_job` 每次续用 job 都会重叠全局表，改完字典不用重开任务。
 - **不允许各本自说自话**：`add_glossary` 遇到与全局表不同的译法直接拒绝，回执给 `using`；要改就 `remember_glossary(overrides={...})`。
-- **只放人名/地名/专名**。品牌与型号（`Ford`、`Taurus`、`Massey-Ferguson`）按 error 级硬约束会为了一处缺词重写整块近万字符，留在 job 级当软性习惯更划算。
+- **但同一个词在另一本书里可以另有所指**：`add_glossary(job_id, {"Ram": "公羊"}, job_only=True)` 只在本 job 遮蔽系列默认值——书内以本地译法为准（第一集是皮卡，第二集是公羊），别的书照旧 `Ram → 拉姆`。遮蔽属于单本状态，不会被 `_promote_learned` 写进 `glossary.json`，`remember_glossary` 也跳过它；续跑（resume）同样不会把它抹回去。
+- **一致性没有等级之分**：人名、地名、品牌、型号、设备编号，一视同仁，一本书里一个译法。便宜的是**失败路径**而不是规则本身——见下面第 5 条的三级代修：缺一处词不再让模型重写整块近万字符。
 
 **这张表不需要人填。** 服务端自己从译文里认人：中文译名出现的次数与源文原名出现的次数相等，所以收到第一块译文后就能把 `Marlow` 对应到"马洛"并记账（见下）。书翻完导出时，`_promote_learned` 再把这本书用稳了的人名并进 `glossary.json`（回执里 `glossary_promoted` 逐条列出被学到的名字），下一卷开书就自动继承。与已有条目冲突、或在本书里漂移过的名字不会晋升，留给 `remember_glossary(overrides={...})` 处理——自动晋升永远覆盖不了已经谈定的译法。
 
 ## 长篇小说里的人名/地名一致性
 
-五个机制，全部在服务端：
+六个机制，全部在服务端：
 
 1. **`open_job` 挖名字** —— 拉丁文取大写词与两词短语，中日韩按「姓氏 + 1~2 字」取 2/3 字串；再用出现次数、停用词表、"必须出现过句中出现"三重过滤，返回 `name_candidates`（含 `count`、`first_chunk`、`in_glossary`）。这份清单只是告诉模型"这些是专名"，不需要任何人填表。
 2. **`deliver` 从译文里认译名** —— 一块译文交上来，服务端数：源文里某个名字出现 N 次，译文里哪个 2~6 字中文串正好出现 N 次（同长度嵌套取最长：温特斯 胜过 温特；仍有多个就按首次出现位置区分，差距不够大就等下一块），记进 job 术语表。零模型 token、零人工。
 3. **信任分级** —— 刚认下的译名只是 `learned`：别处若换说法只报 warn，不拦块；等第二块独立用同一个译法，升级为 `confirmed`，之后才按 error 拦。避免一次误认把整本书带偏。
 4. **`next_chunk` 跨块衔接** —— `prev_tail`（上一块原文末 200 字）、`prev_translation_tail`（上一块译文末 200 字）、`prev_status`。块首的代词、省略主语不再丢失指代对象。
-5. **`submit_translation` 逐块 QC + `check_consistency` 跨块审计** —— `glossary_miss` 把"该译名缺失或换了个说法"判成 error 级（soft 术语判 warn），把该块留在队首；跨块审计遍历每个含该术语的块，用 `submitted_before_term_existed` 标出"提交时间早于术语加入时间"的那些。
+5. **三级代修，先修再打回** —— error 级 `glossary_miss` 先过 `_repair_misses`：① 译文里还留着拉丁原名（`Ford`、`Ram 1500`）就按词边界就地换成译法，URL 与路径片段不动；② 本块用了另一种中文写法（`Mira` 写成 `米娜`），用"一个 2~6 字中文字串的出现次数恰好等于源文里该名字的次数"定位别名，整块换成规范译法，并把别名记进 `glossary_aliases`，后面各块直接改；③ 两层都没把握才让该块留在队首，按 `patch_chunk` 逐段修。回执用 `repaired` 列出改了什么，记录里留档，导出头部统计"服务端自动代修 N 处"。
+6. **`submit_translation` 逐块 QC + `check_consistency` 跨块审计** —— `glossary_miss` 把"该译名缺失或换了个说法"判成 error 级（soft 术语判 warn），把该块留在队首；跨块审计遍历每个含该术语的块，用 `submitted_before_term_existed` 标出"提交时间早于术语加入时间"的那些。
 
 术语表以源文写法为键，所以别名（`Arron`、`Ron`）要各写一条、指向同一译法。
 
@@ -204,7 +206,7 @@ deliver(ticket, 译文)         ← 程序清洗 + QC + 决定下一步
 ## 开发
 
 ```bash
-python smoke_test.py   # 端到端：stdio 握手 + 主流程 + 67 条回归（R1–R67）
+python smoke_test.py   # 端到端：stdio 握手 + 主流程 + 70 条回归（R1–R70）
 ```
 
 文件：`server.py`（MCP server）、`smoke_test.py`、`pyproject.toml`、`LICENSE`、`readme.md`（英文）。

@@ -1068,6 +1068,66 @@ def main():
     assert n67["prev_translation_tail"] and n67["summary"], n67
     print("PASS R67 full mode keeps the continuity fields")
 
+    # R68: every term is a hard constraint, so the server has to make the miss
+    # cheap instead of relaxing the rule. A name left in latin gets swapped for
+    # its rendering in place — no 10k-char regeneration over one word
+    src68 = ("Ford pulled onto the road, Ford stopped by the barn and Ford "
+             "switched off the engine.")
+    j68 = tool("open_job", {"title": "repair-latin", "source_text": src68,
+                            "chunk_chars": 4000, "glossary": {"Ford": "福特"}})
+    p68 = tool("pull_chunk", {"job_id": j68["job_id"]})
+    d68 = tool("deliver", {"ticket": p68["ticket"],
+                           "text": "Ford把车开上公路，Ford在谷仓边停下，Ford熄了火。"})
+    assert d68["accepted"] is True, d68
+    assert d68["repaired"] == [{"term": "Ford", "via": "latin", "count": 3}], d68
+    assert not [f for f in (d68.get("findings") or [])
+                if f["kind"] == "glossary_miss"], d68
+    got68 = raw("check_consistency", {"job_id": j68["job_id"]})
+    assert got68["clean"] is True or not got68["drift"], got68
+    print("PASS R68 latin residue swapped for the agreed rendering:", d68["repaired"])
+
+    # R69: the same term under a different Chinese spelling is normalised, and
+    # the alias is remembered so later chunks are fixed without re-detecting it
+    src69 = ("Mira set the trap, Mira waited by the fence and Mira counted the birds.\n\n"
+             "Mira climbed the ladder, Mira cut the rope and Mira climbed down.")
+    j69 = tool("open_job", {"title": "repair-alias", "source_text": src69,
+                            "chunk_chars": 100, "glossary": {"Mira": "米拉"}})
+    assert j69["chunks_total"] == 2, j69
+    p69 = tool("pull_chunk", {"job_id": j69["job_id"]})
+    d69 = tool("deliver", {"ticket": p69["ticket"],
+                           "text": "米娜设好陷阱，米娜在栅栏边等着，米娜数着鸟。"})
+    assert d69["accepted"] is True, d69
+    assert d69["repaired"] == [{"term": "Mira", "via": "alias", "from": "米娜",
+                                "count": 3}], d69
+    aliases69 = raw("job_status", {"job_id": j69["job_id"]})
+    assert aliases69["ok"], aliases69
+    p69b = tool("pull_chunk", {"job_id": j69["job_id"]})
+    d69b = tool("deliver", {"ticket": p69b["ticket"],
+                            "text": "米娜爬上梯子，米娜割断绳子，米娜爬了下来。"})
+    assert d69b["accepted"] is True and d69b["repaired"][0]["via"] == "alias", d69b
+    assert "米娜" not in raw("check_consistency", {"job_id": j69["job_id"]}).__str__()
+    print("PASS R69 other spelling of a name normalised:", d69b["repaired"])
+
+    # R70: one word can mean different things in different volumes (a pickup in
+    # one book, an animal in the next). job_only shadows the series default for
+    # this job alone — inside the book the spelling stays absolute, and the
+    # shadow never leaks into the shared file or the promotion
+    j70 = tool("open_job", {"title": "shadow-vol", "source_text": "Arron drove past the field.",
+                            "chunk_chars": 4000, "glossary": {"Arron": "亚伦"}})
+    r70 = raw("add_glossary", {"job_id": j70["job_id"], "pairs": {"Arron": "阿伦"},
+                               "job_only": True})
+    assert r70["ok"] is True and r70["glossary_shadow"] == {"Arron": "阿伦"}, r70
+    g70 = tool("glossary_lookup", {"job_id": j70["job_id"]})["glossary"]
+    assert g70["Arron"] == "阿伦", g70
+    assert json.loads(gfile.read_text(encoding="utf-8"))["terms"]["Arron"] == "亚伦"
+    tool("remember_glossary", {"job_id": j70["job_id"]})
+    assert json.loads(gfile.read_text(encoding="utf-8"))["terms"]["Arron"] == "亚伦"
+    r70b = raw("open_job", {"title": "shadow-vol", "chunk_chars": 4000})
+    assert r70b.get("resumed") is True, r70b
+    g70b = tool("glossary_lookup", {"job_id": j70["job_id"]})["glossary"]
+    assert g70b["Arron"] == "阿伦", g70b       # a resume must not undo the shadow
+    print("PASS R70 book-local rendering shadows the series default:", r70["glossary_shadow"])
+
     proc.terminate()
 
     print("SMOKE PASS")

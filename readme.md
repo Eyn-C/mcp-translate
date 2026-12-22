@@ -45,19 +45,21 @@ Every tool answers `{"ok": false, "error": "job not found: ..."}` for an unknown
 - **It wins.** `open_job` merges the glossary of another job (`glossary_from`), then the one you passed, then the account-wide table — last one takes precedence, so volume two proposing 阿伦 for `Arron` gets 亚伦 back, with `glossary_overridden_by_global: [{"term": "Arron", "asked": "阿伦", "using": "亚伦"}]` saying so out loud.
 - **Resumes pick up renames.** `_resume_job` re-applies the global table on every resume, so editing the file does not mean reopening the book.
 - **No volume gets to disagree.** `add_glossary` refuses a rendering that differs from the global one and returns the one in force; to change it for the whole series, `remember_glossary(overrides={...})`.
-- **People, places, proper nouns only.** Brands and models (`Ford`, `Taurus`, `Massey-Ferguson`) as error-level terms cost a full ~10K-character chunk rewrite over one missing word; keep those at job level as a soft habit.
+- **Unless the word itself means something else.** `add_glossary(job_id, {"Ram": "公羊"}, job_only=True)` shadows the series default for that job alone: inside the book the local rendering is absolute (a pickup in volume one, an animal in volume two), other books keep `Ram → 拉姆`. A shadow is book-specific state, so it is never promoted into `glossary.json` and `remember_glossary` skips it. Resuming a job does not undo it either.
+- **Everything is a constraint, nothing is graded.** A person, a place, a brand, a model number — one rendering per book, no soft category. What stays cheap is the *failure*, not the rule: see the three repair layers below, which fix a miss without asking the model for a 10K-character rewrite.
 
 **Nobody fills this table in.** The server reads names off the translations: a Chinese rendering repeats exactly as often as the Latin original, so from the first delivered chunk it can pair `Marlow` with 马洛 and record it (see below). When a book finishes exporting, `_promote_learned` folds the names that held up into `glossary.json` — the receipt lists them under `glossary_promoted` — and the next volume inherits them at `open_job`. Terms that clash with an existing entry, or drifted inside the book, are not promoted; those wait for `remember_glossary(overrides={...})`. Promotion can never overwrite an agreed rendering.
 
 ## Keeping names consistent in a long novel
 
-Five mechanisms, all server-side:
+Six mechanisms, all server-side:
 
 1. **Name mining at `open_job`** — capitalised tokens and two-word phrases (latin sources) or surname-anchored 2/3-character strings (han sources), filtered by frequency, a stoplist and "must also appear mid-sentence", returned as `name_candidates` with `count`, `first_chunk` and `in_glossary`. The list only tells the model which words are names; no one has to fill a form.
 2. **Learning renderings in `deliver`** — the source uses a name N times, so its Chinese rendering appears N times too: among the 2–6 character CJK strings with exactly that count, the longest wins (温特斯 over 温特), and a remaining tie is broken by where each first occurs — a tie too close to call waits for a clearer chunk. Recorded in the job glossary with zero model tokens and zero user editing.
 3. **Staged trust** — a fresh guess is `learned`: a different rendering elsewhere only warns. Once a second chunk independently uses it, it becomes `confirmed` and blocks like any agreed term. One bad guess cannot drag a whole book.
 4. **Boundary continuity in `next_chunk`** — `prev_tail` (last 200 chars of the previous chunk's source), `prev_translation_tail` (last 200 chars of its translation) and `prev_status`. Pronouns and elided subjects at a chunk start keep their antecedent.
-5. **Per-chunk QC on `submit_translation` + the `check_consistency` audit** — `glossary_miss` turns a missing or different rendering into an error-level finding that keeps the chunk at the head of the queue (warn, while the term is still `learned`); the audit walks every chunk containing the term, lists the ones using another rendering, and marks `submitted_before_term_existed`. **Chunk fingerprints** guard the most common long-job failure: every chunk has a `chunk_sha`, and `submit_translation` refuses a text that belongs to another slot — the model losing track and submitting chunk 8 into chunk 7, which paragraph QC cannot catch when the counts happen to match.
+5. **Three repair layers before a rewrite** — an error-level `glossary_miss` first goes through `_repair_misses`: (a) a name the translation left in latin (`Ford`, `Ram 1500`) is swapped for its rendering in place, word-boundary only and never inside a url or a path; (b) when the chunk used another Chinese spelling (`米娜` for `Mira`), a name-like CJK string repeating exactly as often as the source term identifies the alias, the chunk is rewritten to the agreed rendering and the alias is remembered in `glossary_aliases` so later chunks are fixed directly; (c) only when neither layer is confident does the chunk stay at the head of the queue with the paragraph-level `patch_chunk` hint. The receipt lists what was touched under `repaired`, the record keeps it, and the export header counts them.
+6. **Per-chunk QC on `submit_translation` + the `check_consistency` audit** — `glossary_miss` turns a missing or different rendering into an error-level finding that keeps the chunk at the head of the queue (warn, while the term is still `learned`); the audit walks every chunk containing the term, lists the ones using another rendering, and marks `submitted_before_term_existed`. **Chunk fingerprints** guard the most common long-job failure: every chunk has a `chunk_sha`, and `submit_translation` refuses a text that belongs to another slot — the model losing track and submitting chunk 8 into chunk 7, which paragraph QC cannot catch when the counts happen to match.
 
 Glossary entries are keyed on the source string, so add every alias you care about (`Arron`, `Ron`) as separate entries pointing at the same rendering.
 
@@ -179,7 +181,7 @@ Consistency is supposed to be a hard constraint enforced by a glossary. Hand tha
 ## Development
 
 ```bash
-python smoke_test.py   # end to end: stdio handshake + main flow + 67 regressions (R1-R67)
+python smoke_test.py   # end to end: stdio handshake + main flow + 70 regressions (R1-R70)
 ```
 
 Files: `server.py` (the MCP server), `smoke_test.py`, `pyproject.toml`, `LICENSE`, `readme-zh.md` (Chinese).
