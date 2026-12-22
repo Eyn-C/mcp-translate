@@ -62,7 +62,7 @@ finished: true 时把 export.message（两条路径）原样告诉用户。
 | `open_job` | 按段落边界切块（`chunk_chars=10000`），返回挖掘出的人名候选。`glossary_from=<job>` 直接继承上一卷的人名表；同一份源文的未完成 job 自动续用（标题猜错也接回），`force=true` 另起 |
 | `use_job` | 把本机指针指向某个 job（标题或 id），之后 `pull_chunk()` 不带参数就翻这本 |
 | `pull_chunk` | 推荐入口：服务端决定下一块，只回票、原文、段数、本块用到的术语切片、进度和一句 `next` |
-| `deliver` | 推荐入口：交回这张票的译文，清洗 → QC → 下一张票，或 `accepted:false` + `fix`。最后一块通过即自动导出（`auto_export=false` 关掉） |
+| `deliver` | 推荐入口：交回这张票的译文，清洗 → QC → 下一张票，或 `accepted:false` + `fix`。最后一块通过即自动导出（`auto_export=false` 关掉）。`notes=[{term,as,why}]` 声明一次有意的别名——同名的地名可以自己定译法，导出头会写明 |
 | `patch_chunk` | 只改**已接收**块的某一段；改到 QC 不过会被拒绝，原文保留 |
 | `next_chunk` | 手动挡：待翻块 + 帧 + 摘要 + 跨块尾部 + 延后列表 + 上次 findings |
 | `next_chunks` | 一次取 ≤5 块，配 `submit_frames` 做批处理 |
@@ -145,7 +145,7 @@ job 状态是纯 JSON，故意如此，方便直接打开：Windows 在 `%LOCALA
 ## 开发
 
 ```bash
-python smoke_test.py   # stdio 握手 + 主流程 + 94 条回归（R1–R94）
+python smoke_test.py   # stdio 握手 + 主流程 + 96 条回归（R1–R96）
 ```
 
 文件：`server.py`、`smoke_test.py`、`pyproject.toml`、`LICENSE`、`readme.md`。

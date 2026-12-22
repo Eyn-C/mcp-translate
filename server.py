@@ -679,21 +679,91 @@ def _learn_names(job: dict, idx: int, trans: str) -> dict:
 
 
 
+def _permitted(job: dict) -> dict[str, list[str]]:
+    """Renderings the book is *allowed* to use besides the agreed one.
+
+    Only what the model declared out loud counts. `glossary_aliases` is a
+    different animal: those are spellings the server caught and rewrote itself, so
+    they must keep being caught, not become lawful."""
+    out: dict[str, list[str]] = {}
+    for d in job.get("glossary_declared") or []:
+        term, as_ = str(d.get("term") or ""), str(d.get("as") or "")
+        if not term or not as_:
+            continue
+        lst = out.setdefault(term, [])
+        if as_ not in lst:
+            lst.append(as_)
+    return out
+
+
+def _read_notes(job: dict, idx: int, notes, text: str) -> tuple[list[dict], dict]:
+    """Read what the model says about the book: "Avery the town is 艾佛里".
+
+    A name can be a girl and a place, and only the translator knows which one this
+    paragraph means; the server cannot adjudicate that, and refusing the chunk
+    three times over it costs a chapter. So the declaration is not a violation to
+    police, it is a decision to file.
+
+    Nothing is written here: a rejected delivery is thrown away whole, and a
+    decision read off it must not become a fact about the book. The caller keeps
+    the returned entries and commits them only once the chunk is accepted.
+    """
+    if not notes:
+        return [], {}
+    glossary = job.get("glossary") or {}
+    src = (job["chunks"][idx]["source"] if idx < len(job["chunks"]) else "")
+    known = {str(k).lower() for k in glossary}
+    have = {(d.get("term"), d.get("as")) for d in job.get("glossary_declared") or []}
+    filed: list[dict] = []
+    extra: dict[str, list[str]] = {}
+    for note in notes:
+        if not isinstance(note, dict):
+            continue
+        term = str(note.get("term") or "").strip()
+        as_ = str(note.get("as") or "").strip()
+        why = str(note.get("why") or "").strip()[:80]
+        if not term or not as_ or len(as_) > 24:
+            continue
+        if as_ == str(glossary.get(term) or "") or as_ not in (text or ""):
+            continue
+        if term.lower() not in known and not _contains_term(src, term):
+            continue                      # nothing in this chunk to attach it to
+        extra.setdefault(term, []).append(as_)
+        if (term, as_) in have:
+            continue
+        entry = {"term": term, "as": as_, "chunk": idx,
+                 "at": time.strftime("%Y-%m-%dT%H:%M:%S")}
+        if why:
+            entry["why"] = why
+        have.add((term, as_))
+        filed.append(entry)
+    return filed, extra
+
+
+def _file_notes(job: dict, filed: list[dict]) -> None:
+    job.setdefault("glossary_declared", []).extend(filed)
+
+
 def _qc_with_repair(job: dict, idx: int, src_paras: list[str], trans: str,
-                    soft: set[str] | None = None):
+                    soft: set[str] | None = None,
+                    extra: dict[str, list[str]] | None = None):
     """QC, then let the server fix term misses itself before rejecting the chunk.
 
     Only `glossary_miss` errors are repaired; paragraph misalignment and residue
     are the model's problem. The returned text is what gets stored, so the repair
     is part of the record, not a filter applied on the way out."""
     glossary = job.get("glossary") or {}
-    findings = _qc(src_paras, trans, glossary, job["target_lang"], soft)
+    aliases = _permitted(job)
+    for term, lst in (extra or {}).items():      # this delivery's own declarations
+        aliases.setdefault(term, [])
+        aliases[term] = list(dict.fromkeys(aliases[term] + list(lst)))
+    findings = _qc(src_paras, trans, glossary, job["target_lang"], soft, aliases)
     if not any(f["kind"] == "glossary_miss" and f["level"] == "error" for f in findings):
         return trans, findings, []
     fixed, repaired, pending = _repair_misses(job, idx, trans, findings)
     if not repaired:
         return trans, findings, []
-    after = _qc(src_paras, fixed, glossary, job["target_lang"], soft)
+    after = _qc(src_paras, fixed, glossary, job["target_lang"], soft, aliases)
     if any(f["level"] == "error" for f in after):
         # the text is going back to the model, so nothing it told us about the
         # book survives — including the alias this repair just guessed
@@ -1018,8 +1088,10 @@ def _length_bounds(src_script: str, tgt_script: str) -> tuple[float, float]:
 
 
 def _qc(src_paras: list[str], trans: str, glossary: dict, target_lang: str,
-        soft: set[str] | None = None) -> list[dict]:
+        soft: set[str] | None = None,
+        aliases: dict[str, list[str]] | None = None) -> list[dict]:
     soft = soft or set()
+    aliases = aliases or {}
     findings: list[dict] = []
     t_paras = _paragraphs(trans)
     aligned = True
@@ -1068,6 +1140,12 @@ def _qc(src_paras: list[str], trans: str, glossary: dict, target_lang: str,
         if _nested_only(src_joined, term, glossary):
             continue
         if _term_rendered(trans, term, str(tgt), renderings):
+            continue
+        # a declared alias is a rendering this book is allowed to use: the model
+        # said out loud that this spelling is the same referent, and the server
+        # has no standing to overrule it
+        if any(_term_rendered(trans, term, str(a), renderings)
+               for a in aliases.get(term, [])):
             continue
         # Point at the paragraphs that need the term, but name no tool here. At
         # deliver time this text is not stored yet, so patch_chunk cannot touch
@@ -1469,6 +1547,7 @@ def _consistency(job: dict, limit: int = 20) -> dict:
     sources = [c["source"].lower() for c in job["chunks"]]
     renderings = {str(v) for v in glossary.values()}
     trans = job["translations"]
+    aliases = _permitted(job)
     drift: list[dict] = []
     never: dict[tuple[str, str], dict] = {}
     pending: set[int] = set()
@@ -1481,7 +1560,10 @@ def _consistency(job: dict, limit: int = 20) -> dict:
         pending.update(i for i in hits if str(i) not in trans)
         bad = [i for i in hits if str(i) in trans
                and not _term_rendered(trans[str(i)]["text"], term, str(tgt),
-                                      renderings)]
+                                      renderings)
+               and not any(_term_rendered(trans[str(i)]["text"], term, str(a),
+                                          renderings)
+                           for a in aliases.get(term, []))]
         for i in hits:
             rec = trans.get(str(i))
             if not rec:
@@ -1516,6 +1598,9 @@ def _consistency(job: dict, limit: int = 20) -> dict:
             "weak_chunks": sorted({w["chunk"] for w in weak}),
             "stray_latin": stray[:limit],
             "stray_chunks": sorted({s["chunk"] for s in stray}),
+            "declared": [{"term": d.get("term"), "as": d.get("as"),
+                          **({"why": d["why"]} if d.get("why") else {})}
+                         for d in job.get("glossary_declared") or []],
             "pending_chunks": sorted(pending),
             "clean": not drift}
 
@@ -1915,7 +2000,8 @@ def next_chunk(job_id: str) -> dict:
 @mcp.tool()
 @_serialized("job_id")
 def submit_translation(job_id: str, chunk_index: int = -1, text: str = "",
-                       chunk_sha: str = "", frame: dict | None = None) -> dict:
+                       chunk_sha: str = "", frame: dict | None = None,
+                       notes: list | None = None) -> dict:
     """Submit one translation frame. `chunk_index=-1` means "the pending chunk".
     Prefer passing the whole `frame` from next_chunk: job_id, seq, source_sha and
     prev_source_sha are validated before anything is written, so a translation
@@ -1971,8 +2057,9 @@ def submit_translation(job_id: str, chunk_index: int = -1, text: str = "",
                 "hint": "this chunk is already accepted; patch_chunk replaces one "
                         "paragraph — submit_translation never overwrites a slot"}
     paras_src = _paragraphs(job["chunks"][chunk_index]["source"])
+    filed, note_extra = _read_notes(job, chunk_index, notes, text)
     text, findings, repaired = _qc_with_repair(
-        job, chunk_index, paras_src, text, _soft_terms(job))
+        job, chunk_index, paras_src, text, _soft_terms(job), note_extra)
     level = "error" if any(f["level"] == "error" for f in findings) else (
         "warn" if findings else "ok")
     forced = False
@@ -2005,6 +2092,7 @@ def submit_translation(job_id: str, chunk_index: int = -1, text: str = "",
                        repaired=repaired, verified=bool(chunk_sha.strip()))
     if forced:
         job["translations"][str(chunk_index)]["forced"] = True
+    _file_notes(job, filed)
     picked = _learn_names(job, chunk_index, text)
     _write(job)
     nxt = _cursor(job)
@@ -2014,6 +2102,8 @@ def submit_translation(job_id: str, chunk_index: int = -1, text: str = "",
            "next_index": nxt, "finished": nxt is None}
     if forced:
         out["forced"] = True
+    if filed:
+        out["declared"] = filed
     if repaired:
         out["repaired"] = repaired
     if picked["learned"] or picked["confirmed"]:
@@ -2202,6 +2292,9 @@ def job_status(job_id: str) -> dict:
             "holes": _compact(sorted(set(missing) | set(_deferred(job)))),
             "forced": _compact([i for i in submitted
                                 if job["translations"][str(i)].get("forced")]),
+            "declared": [{"term": d.get("term"), "as": d.get("as"), "chunk": d.get("chunk"),
+                          **({"why": d["why"]} if d.get("why") else {})}
+                         for d in job.get("glossary_declared") or []],
             "qc_flagged": flagged, "deferred": _deferred(job),
             "unverified_chunks": unverified,
             "retried_chunks": retried,
@@ -2253,6 +2346,7 @@ def check_consistency(job_id: str) -> dict:
            "terms_checked": cons["terms_checked"], "drift": cons["drift"],
            "drift_chunks": cons["drift_chunks"],
            "swapped": cons["swapped"], "swapped_chunks": cons["swapped_chunks"],
+           "declared": cons["declared"],
            "weak_coverage": cons["weak_coverage"],
            "weak_chunks": cons["weak_chunks"],
            "stray_latin": cons["stray_latin"],
@@ -2327,6 +2421,7 @@ def _export(job: dict, out_path: str = "", fmt: str = "md") -> dict:
     holes = _compact(sorted(set(missing) | set(_deferred(job))))
     forced = [i for i in _submitted(job)
               if job["translations"][str(i)].get("forced")]
+    declared = [f"{d.get('term')}→{d.get('as')}" for d in cons.get("declared") or []]
     if fmt == "md":
         body = f"# {job['title']}\n\n> exported {time.strftime('%Y-%m-%d %H:%M:%S')}; " \
                f"{len(parts)}/{total} chunks" + \
@@ -2341,6 +2436,7 @@ def _export(job: dict, out_path: str = "", fmt: str = "md") -> dict:
                (f"; a term never used bare in {len(cons['swapped_chunks'])} chunks" if cons["swapped_chunks"] else "") + \
                (f"; thin name coverage in {len(cons['weak_chunks'])} chunks" if cons["weak_coverage"] else "") + \
                (f"; untranslated latin in {len(cons['stray_chunks'])} chunks" if cons["stray_chunks"] else "") + \
+               (f"; declared renderings {_compact(declared)}" if declared else "") + \
                (f"; {repaired_total} term repairs applied server-side" if repaired_total else "") + \
                "\n\n" + body
     out = Path(out_path) if out_path else EXPORTS_DIR / f"{job['id']}-export.{fmt}"
@@ -2638,11 +2734,15 @@ def _fix_hint(findings: list[dict], para_count: int,
             hints.append(f'第 {where} 段里把 {f.get("term")!r} 译成 {f.get("expected")!r}，'
                          f'整块重交一次（被拒的译文没有落盘，patch 无从下手）')
             if src_paras and _also_a_place(src_paras, str(f.get("term") or "")):
+                term_q = json.dumps(str(f.get("term") or ""), ensure_ascii=False)
                 # the same spelling is both a name and a place here, and no
                 # dictionary can say which one this paragraph means
                 hints.append(f"{f.get('term')!r} 在本书里既是人名也是地名，"
                              f"同一拼写用同一译法就行（{f.get('expected')!r}），"
-                             f"靠上下文区分，不必为地名另起一个音译")
+                             f"靠上下文区分，不必为地名另起一个音译；"
+                             f"确实要另起，就在 deliver 里声明 "
+                             f"notes=[{{\"term\": {term_q}, \"as\": \"你的译法\", "
+                             f"\"why\": \"镇名\"}}]，服务端会记进导出头")
         elif kind == "wrong_span":
             hints.append(f.get("detail", "") + " —— 重交时请译 ticket 里这一块的 source")
         else:
@@ -2804,13 +2904,19 @@ def use_job(key: str = "") -> dict:
 
 @mcp.tool()
 @_serialized("job_id")
-def deliver(job_id: str = "", ticket: str = "", text: str = "") -> dict:
+def deliver(job_id: str = "", ticket: str = "", text: str = "",
+            notes: list | None = None) -> dict:
     """Loop step 2. Hand back the translation of the ticketed chunk.
 
     `job_id` may be omitted — the ticket identifies the job. The server cleans
     formatting, runs QC, then decides: accepted → the next ticket and its source
     are in the reply; refused → `fix` says what to change and the ticket stays
-    valid; finished → the book is already exported."""
+    valid; finished → the book is already exported.
+
+    `notes` files a decision instead of arguing about one: when a spelling is
+    both a name and a place, deliver `notes=[{"term": "Avery", "as": "艾佛里",
+    "why": "镇名"}]` along with the text. That alias then counts as a rendering of
+    the term for the rest of the book, and the export header lists it."""
     if job_id.strip():
         job, err = _resolve_job(job_id)
     else:
@@ -2841,8 +2947,9 @@ def deliver(job_id: str = "", ticket: str = "", text: str = "") -> dict:
         return {"ok": False, "error": "text is empty", "ticket": ticket,
                 "hint": "send the translation itself, not a description of it"}
     src_paras = _paragraphs(chunk["source"])
+    filed, note_extra = _read_notes(job, seq, notes, norm)
     norm, findings, repaired = _qc_with_repair(job, seq, src_paras, norm,
-                                               _soft_terms(job))
+                                               _soft_terms(job), note_extra)
     span = _wrong_span(job, seq, norm)
     if span:
         findings = list(findings) + [span]
@@ -2884,6 +2991,7 @@ def deliver(job_id: str = "", ticket: str = "", text: str = "") -> dict:
                        repaired=repaired, verified=True, secs=secs)
     if forced:
         job["translations"][str(seq)]["forced"] = True
+    _file_notes(job, filed)              # the chunk landed, so the decision holds
     picked = _learn_names(job, seq, norm)
     _write(job)
     nxt = _cursor(job)
@@ -2899,6 +3007,8 @@ def deliver(job_id: str = "", ticket: str = "", text: str = "") -> dict:
         out["findings"] = findings
     if repaired:
         out["repaired"] = repaired      # what the server fixed instead of asking
+    if filed:
+        out["declared"] = filed         # recorded, and now counts as a rendering
     if picked["learned"] or picked["confirmed"]:
         out["glossary_learned"] = picked["learned"]      # recorded, now enforced
         if picked["confirmed"]:

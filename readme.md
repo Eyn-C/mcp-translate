@@ -62,7 +62,7 @@ Switch books with use_job(<title>). Do not explain. Do not write scripts.
 | `open_job` | Chunk the source at paragraph boundaries (`chunk_chars=10000`) and return mined name candidates. `glossary_from=<job>` inherits the last volume's names; the same source resumes its unfinished job (title irrelevant), `force=true` starts over |
 | `use_job` | Point the machine at one job by title or id; a bare `pull_chunk()` then works on it |
 | `pull_chunk` | Recommended entry: the server decides which chunk is next and returns ticket, source, paragraph count, the glossary slice that chunk uses, progress and one line of `next` |
-| `deliver` | Recommended entry: hand back the translation for that ticket; cleanup → QC → next ticket, or `accepted:false` + `fix`. The last accepted chunk auto-exports (`auto_export=false` to disable) |
+| `deliver` | Recommended entry: hand back the translation for that ticket; cleanup → QC → next ticket, or `accepted:false` + `fix`. The last accepted chunk auto-exports (`auto_export=false` to disable). `notes=[{term,as,why}]` files a deliberate alias — a name that is also a place can be rendered once and the header says so |
 | `patch_chunk` | Edit one paragraph of an **accepted** chunk; a patch that would fail QC is refused and the original kept |
 | `next_chunk` | Manual entry: pending chunk plus frame, summary, boundary tails, deferrals and the last findings |
 | `next_chunks` | Up to 5 chunks in one call, for batching with `submit_frames` |
@@ -145,7 +145,7 @@ A long context makes the model do four jobs at once: read the history, guess whe
 ## Development
 
 ```bash
-python smoke_test.py   # stdio handshake + main flow + 94 regressions (R1-R94)
+python smoke_test.py   # stdio handshake + main flow + 96 regressions (R1-R96)
 ```
 
 Files: `server.py`, `smoke_test.py`, `pyproject.toml`, `LICENSE`, `readme-zh.md`.

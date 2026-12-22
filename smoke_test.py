@@ -1567,6 +1567,72 @@ def main():
     print("PASS R93 identical bytes are not a new attempt, structure still is; "
           "R94 a homograph is told the convention")
 
+    # R95: a declaration turns a conflict into a decision. Avery is both the girl
+    # and the town; the model says so once, the server files it, and the rest of
+    # the book may use the town spelling without a fight.
+    src98 = ("They pressed on into Avery and parked on the main street.\n\n"
+             "Avery waved from the porch of the white house and went back inside.")
+    j98 = tool("open_job", {"title": "declare-homograph", "source_text": src98,
+                            "chunk_chars": 4000, "glossary": {"Avery": "艾弗里"}})
+    p98 = tool("pull_chunk", {"job_id": j98["job_id"]})
+    d98 = tool("deliver", {"ticket": p98["ticket"],
+                           "text": "他们继续往前，进了艾佛里，在大街上停了车。\n\n"
+                                   "艾佛里从白房子的门廊上挥了挥手，转身回屋了。",
+                           "notes": [{"term": "Avery", "as": "艾佛里",
+                                      "why": "镇名，Huttonsville 旁边"}]})
+    assert d98.get("accepted") is True, d98
+    assert d98.get("forced") is None, d98            # no refusal, so nothing forced
+    assert d98["declared"][0]["as"] == "艾佛里", d98
+    cons98 = tool("check_consistency", {"job_id": j98["job_id"]})
+    assert cons98.get("drift") == [], cons98
+    assert cons98["declared"] == [{"term": "Avery", "as": "艾佛里",
+                                  "why": "镇名，Huttonsville 旁边"}], cons98
+    st98 = tool("job_status", {"job_id": j98["job_id"]})
+    assert st98["declared"][0]["as"] == "艾佛里" and st98.get("forced") == "", st98
+    e98 = tool("export_job", {"job_id": j98["job_id"]})
+    head98 = Path(e98["path"]).read_text(encoding="utf-8")[:500]
+    assert "declared renderings Avery→艾佛里" in head98, head98
+
+    # a declaration the text does not back up is not a permission slip
+    j99 = tool("open_job", {"title": "declare-nothing",
+                            "source_text": "Avery waved from the porch and went in.",
+                            "chunk_chars": 4000, "glossary": {"Avery": "艾弗里"}})
+    p99 = tool("pull_chunk", {"job_id": j99["job_id"]})
+    d99 = tool("deliver", {"ticket": p99["ticket"],
+                           "text": "有人在门廊上挥了挥手，转身进屋了。",
+                           "notes": [{"term": "Avery", "as": "艾佛里"}]})
+    assert d99.get("accepted") is False, d99
+    assert "declared" not in d99, d99
+    print("PASS R95 a declared alias is filed and counted, an empty one is not")
+
+    # R96: a declaration rides on the delivery, not on the book. If the chunk is
+    # refused, the decision is refused with it — otherwise one rejected attempt
+    # would quietly license every later chunk.
+    j100 = tool("open_job", {"title": "declare-on-reject",
+                             "source_text": ("They pressed on into Avery and parked "
+                                             "on the main street.\n\nAvery waved from "
+                                             "the porch and went back inside the house."),
+                             "chunk_chars": 4000,
+                             "glossary": {"Avery": "艾弗里"}})
+    p100 = tool("pull_chunk", {"job_id": j100["job_id"]})
+    d100 = tool("deliver", {"ticket": p100["ticket"],
+                            "text": "他们继续往前。\n\n进了艾佛里，停了车。\n\n艾佛里挥手。",
+                            "notes": [{"term": "Avery", "as": "艾佛里"}]})
+    assert d100.get("accepted") is False, d100
+    st100 = tool("job_status", {"job_id": j100["job_id"]})
+    assert st100.get("declared") == [], st100
+    d101 = tool("deliver", {"ticket": p100["ticket"],
+                            "text": "他们继续往前，进了艾佛里，在大街上停了车。\n\n"
+                                    "艾佛里从白房子的门廊上挥了挥手，转身回屋了。"})
+    # the refused declaration left no trace: the spelling is treated as a slip and
+    # rewritten server-side, exactly as before the feature existed
+    assert d101.get("accepted") is True, d101
+    assert d101["repaired"] == [{"term": "Avery", "via": "alias",
+                                 "from": "艾佛里", "count": 2}], d101
+    assert tool("job_status", {"job_id": j100["job_id"]}).get("declared") == []
+    assert "艾佛里" not in tool("export_job", {"job_id": j100["job_id"]})["message"]
+    print("PASS R96 a declaration on a refused chunk is refused with it")
+
     # R84: paths follow the platform, not the machine that happened to build it —
     # state under XDG / Application Support / LOCALAPPDATA, deliverables under the
     # documents folder each desktop actually uses (localized on Linux)
