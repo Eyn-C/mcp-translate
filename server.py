@@ -562,16 +562,19 @@ def _qc(src_paras: list[str], trans: str, glossary: dict, target_lang: str) -> l
                           f"(untranslated residue?)",
             })
     for term, tgt in glossary.items():
-        if _contains_term(src_joined, term) and not _contains_term(trans, str(tgt)):
-            # point at the paragraphs that need the term so a chat client can repair
-            # one paragraph with patch_chunk instead of regenerating the whole chunk
-            where = [i for i, p in enumerate(src_paras) if _contains_term(p, term)]
-            findings.append({
-                "level": "error", "kind": "glossary_miss",
-                "detail": f"term {term!r} appears in source but {tgt!r} missing from translation",
-                "term": term, "expected": str(tgt), "para_index": where,
-                "repair": "patch_chunk(seq, para_index, text) on the paragraphs above",
-            })
+        if not _contains_term(src_joined, term):
+            continue
+        if _term_rendered(trans, term, str(tgt)):
+            continue
+        # point at the paragraphs that need the term so a chat client can repair
+        # one paragraph with patch_chunk instead of regenerating the whole chunk
+        where = [i for i, p in enumerate(src_paras) if _contains_term(p, term)]
+        findings.append({
+            "level": "error", "kind": "glossary_miss",
+            "detail": f"term {term!r} appears in source but {tgt!r} missing from translation",
+            "term": term, "expected": str(tgt), "para_index": where,
+            "repair": "patch_chunk(seq, para_index, text) on the paragraphs above",
+        })
     src_nws = len(_SPACE.sub("", src_joined))
     tr_nws = len(_SPACE.sub("", trans))
     if src_nws:
@@ -592,6 +595,33 @@ def _qc(src_paras: list[str], trans: str, glossary: dict, target_lang: str) -> l
 MAX_ATTEMPTS = 3  # an error-level chunk blocks the queue for this many tries
 
 
+def _is_possessive(term: str) -> bool:
+    return term.strip().endswith(("'s", "’s"))
+
+
+def _base_rendering(tgt: str) -> str:
+    """'亚伦的' -> '亚伦': the noun a possessive term renders to."""
+    core = tgt.strip()
+    for suffix in ("的", "之"):
+        if core.endswith(suffix) and len(core) > len(suffix):
+            return core[:-len(suffix)]
+    return ""
+
+
+def _term_rendered(trans: str, term: str, tgt: str) -> bool:
+    """Is the glossary term rendered? A possessive source term ("Arron's") is
+    satisfied by the base name alone: Chinese drops the possessive particle
+    whenever the sentence already implies it, and demanding the literal
+    "亚伦的" flags correct prose as a miss — which burns a whole 10k-char
+    regeneration on every chunk that happens to dodge it."""
+    if _contains_term(trans, tgt):
+        return True
+    if _is_possessive(term):
+        base = _base_rendering(tgt)
+        return bool(base) and _contains_term(trans, base)
+    return False
+
+
 def _cursor(job: dict) -> int | None:
     """Next chunk to work on, in index order: an untranslated chunk, or one
     still at error level (so failures are retried before moving on). A chunk
@@ -607,9 +637,12 @@ def _cursor(job: dict) -> int | None:
 
 
 def _deferred(job: dict) -> list[int]:
-    """Chunks still at error level after MAX_ATTEMPTS submissions."""
+    """Chunks whose retries are spent. Anything merely at error level is still
+    the cursor's business; listing it here too made the same chunk look both
+    'next' and 'deferred' at once."""
     return [i for i in _submitted(job)
-            if job["translations"][str(i)].get("status") == "error"]
+            if job["translations"][str(i)].get("status") == "error"
+            and job["translations"][str(i)].get("attempts", 1) >= MAX_ATTEMPTS]
 
 
 def _submitted(job: dict) -> list[int]:

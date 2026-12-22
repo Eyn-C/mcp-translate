@@ -835,6 +835,18 @@ def main():
     assert "mis-titled-dupe.json" in d53["export"].get("cleaned", []), d53["export"]
     print("PASS R53 finished book clears its stale replicas:", d53["export"]["cleaned"])
 
+    # R54: a possessive glossary term is satisfied by the base name — Chinese
+    # drops 的 whenever the sentence implies it, and demanding the literal form
+    # costs a full chunk regeneration on every chunk that avoids it
+    src54 = "Arron's hand closed on the rail, and Arron's voice was steady."
+    j54 = tool("open_job", {"title": "possessive", "source_text": src54,
+                            "chunk_chars": 4000, "glossary": {"Arron's": "亚伦的"}})
+    p54 = tool("pull_chunk", {"job_id": j54["job_id"]})
+    d54 = tool("deliver", {"ticket": p54["ticket"],
+                           "text": "亚伦的手扣在栏杆上，亚伦的声音很稳。"})
+    assert d54.get("accepted") is True and d54.get("status") == "ok", d54
+    print("PASS R54 possessive term accepts the base rendering")
+
     proc.terminate()
 
     print("SMOKE PASS")
