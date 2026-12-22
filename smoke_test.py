@@ -1633,6 +1633,37 @@ def main():
     assert "艾佛里" not in tool("export_job", {"job_id": j100["job_id"]})["message"]
     print("PASS R96 a declaration on a refused chunk is refused with it")
 
+    # R97: the cross-chunk report must count mentions the way the page reads them.
+    # "strangers" is not Ranger and "winters chill" is not Winters; counting them
+    # invents drift and thin coverage out of ordinary English.
+    j102 = tool("open_job", {"title": "count-mentions",
+                             "source_text": ("Strangers came and went, strangers talked "
+                                             "by the gate, strangers left before dark.\n\n"
+                                             "The water still held winters chill that morning."),
+                             "chunk_chars": 4000,
+                             "glossary": {"Ranger": "护林员", "Winters": "温特斯"}})
+    p102 = tool("pull_chunk", {"job_id": j102["job_id"]})
+    d102 = tool("deliver", {"ticket": p102["ticket"],
+                            "text": "陌生人来了又走，有人在门口说话，天黑前都散了。\n\n"
+                                    "那天早上水还带着冬天的寒意。"})
+    assert d102.get("accepted") is True, d102
+    cons102 = tool("check_consistency", {"job_id": j102["job_id"]})
+    assert cons102["drift"] == [], cons102
+    assert cons102["weak_coverage"] == [], cons102
+
+    # a real Ranger that is rendered once out of three still shows up as thin
+    j103 = tool("open_job", {"title": "count-real",
+                             "source_text": ("The Ranger ate at the counter and the Ranger "
+                                             "paid, then the Ranger walked out to the truck."),
+                             "chunk_chars": 4000, "glossary": {"Ranger": "护林员"}})
+    p103 = tool("pull_chunk", {"job_id": j103["job_id"]})
+    d103 = tool("deliver", {"ticket": p103["ticket"],
+                            "text": "护林员在柜台边吃了饭，另外两个人付了钱，然后一起走向卡车。"})
+    assert d103.get("accepted") is True, d103
+    weak103 = tool("check_consistency", {"job_id": j103["job_id"]})["weak_coverage"]
+    assert weak103 and weak103[0]["term"] == "Ranger" and weak103[0]["rendered"] == 1, weak103
+    print("PASS R97 mentions are counted as words, not as substrings")
+
     # R84: paths follow the platform, not the machine that happened to build it —
     # state under XDG / Application Support / LOCALAPPDATA, deliverables under the
     # documents folder each desktop actually uses (localized on Linux)

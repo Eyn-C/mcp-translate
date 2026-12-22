@@ -1070,6 +1070,18 @@ def _mentions(text: str, term: str) -> bool:
     return _contains_term(text, term)
 
 
+def _count_mentions(text: str, term: str) -> int:
+    """How many times does this text really use `term`? Same casing and
+    word-boundary rule as `_mentions`: "strangers" is not a mention of Ranger,
+    and "winters chill" is not a mention of Winters."""
+    if not term:
+        return 0
+    if term[:1].isupper() and re.search(r"[A-Za-z]", term):
+        pat = r"(?<![A-Za-z0-9])" + re.escape(term) + r"(?![A-Za-z0-9])"
+        return len(re.findall(pat, text or ""))
+    return len(re.findall(re.escape(term), text or "", re.I))
+
+
 def _length_bounds(src_script: str, tgt_script: str) -> tuple[float, float]:
     """Non-space char ratio window for a script pair. CJK packs far more
     meaning per character than latin, so the window flips with the direction
@@ -1544,7 +1556,6 @@ def _consistency(job: dict, limit: int = 20) -> dict:
     total = len(job["chunks"])
     glossary = job.get("glossary") or {}
     added = job.get("glossary_added") or {}
-    sources = [c["source"].lower() for c in job["chunks"]]
     renderings = {str(v) for v in glossary.values()}
     trans = job["translations"]
     aliases = _permitted(job)
@@ -1552,7 +1563,7 @@ def _consistency(job: dict, limit: int = 20) -> dict:
     never: dict[tuple[str, str], dict] = {}
     pending: set[int] = set()
     for term, tgt in glossary.items():
-        hits = [i for i in range(total) if _contains_term(sources[i], term)]
+        hits = [i for i in range(total) if _mentions(job["chunks"][i]["source"], term)]
         if not hits:
             continue
         hits = [i for i in hits
@@ -1633,7 +1644,7 @@ def _weak_coverage(job: dict, min_mentions: int = 3,
             rec = job["translations"].get(str(i))
             if not rec:
                 continue
-            mentions = len(re.findall(re.escape(term), chunk["source"], re.I))
+            mentions = _count_mentions(chunk["source"], term)
             if mentions < min_mentions:
                 continue
             rendered = rec["text"].count(str(tgt))
