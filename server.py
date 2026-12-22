@@ -560,6 +560,18 @@ def _check_frame(job: dict, frame: dict) -> tuple[int | None, dict | None]:
     return seq, None
 
 
+def _pending_payload(job: dict, nxt: int | None) -> dict:
+    """After a successful submit, hand back everything needed for the next chunk
+    so the loop costs one tool call per chunk instead of two."""
+    if nxt is None:
+        return {"finished": True}
+    return {"finished": False,
+            "next_frame": _frame(job, nxt),
+            "next_source": job["chunks"][nxt]["source"],
+            "next_para_count": job["chunks"][nxt]["para_count"],
+            "next_prev_tail": _tail(job["chunks"][nxt - 1]["source"]) if nxt else ""}
+
+
 def _integrity(job: dict) -> dict:
     """Re-read every stored frame: payload checksum must still match, and each
     frame's prev_source_sha must chain to the real previous chunk."""
@@ -767,8 +779,7 @@ def submit_translation(job_id: str, chunk_index: int = -1, text: str = "",
            "attempts": attempts, "verified": bool(chunk_sha.strip()),
            "chunk_index": chunk_index, "chunk_sha": expected_sha,
            "next_index": nxt, "finished": nxt is None}
-    if nxt is not None:
-        out["next_frame"] = _frame(job, nxt)
+    out.update(_pending_payload(job, nxt))
     if level == "error" and attempts >= MAX_ATTEMPTS:
         out["note"] = (f"chunk {chunk_index} failed {attempts} times and is deferred; "
                        f"the queue moves on. Resubmit this index any time to retry.")
@@ -818,9 +829,88 @@ def submit_frames(job_id: str, frames: list) -> dict:
     if accepted:
         _write(job)
     cursor = _cursor(job)
-    return {"ok": True, "accepted": accepted, "rejected": rejected,
-            "done": len(_submitted(job)), "total": len(job["chunks"]),
-            "next_index": cursor, "finished": cursor is None}
+    out = {"ok": True, "accepted": accepted, "rejected": rejected,
+           "done": len(_submitted(job)), "total": len(job["chunks"]),
+           "next_index": cursor, "finished": cursor is None}
+    out.update(_pending_payload(job, cursor))
+    return out
+
+
+@mcp.tool()
+def next_chunks(job_id: str, count: int = 3) -> dict:
+    """Fetch up to `count` (1-5) pending chunks in one call, each with its own
+    frame. Translate them in one reply and hand them back with submit_frames:
+    that is the pipelined loop, three chunks per round trip."""
+    job, err = _job(job_id)
+    if err:
+        return err
+    total = len(job["chunks"])
+    try:
+        count = max(1, min(int(count), 5))
+    except (TypeError, ValueError):
+        return {"ok": False, "error": f"count must be 1..5, got {count!r}"}
+    idxs: list[int] = []
+    for i in range(total):
+        rec = job["translations"].get(str(i))
+        if rec is None or (rec.get("status") == "error"
+                           and rec.get("attempts", 1) < MAX_ATTEMPTS):
+            idxs.append(i)
+            if len(idxs) >= count:
+                break
+    if not idxs:
+        return {"ok": True, "finished": True, "frames": [],
+                "note": "no chunk left; call export_job"}
+    frames = []
+    for i in idxs:
+        rec = job["translations"].get(str(i)) or {}
+        frames.append({"frame": _frame(job, i),
+                       "source": job["chunks"][i]["source"],
+                       "para_count": job["chunks"][i]["para_count"],
+                       "chars": job["chunks"][i]["chars"],
+                       "prev_tail": _tail(job["chunks"][i - 1]["source"]) if i else "",
+                       "glossary": job["glossary"],
+                       "open_findings": rec.get("findings", [])})
+    return {"ok": True, "finished": False, "count": len(frames), "frames": frames,
+            "done": len(_submitted(job)), "total": total,
+            "note": "translate every frame, then submit_frames(job_id, "
+                    "[{frame, text}, ...]) in one call"}
+
+
+@mcp.tool()
+def patch_chunk(job_id: str, seq: int, para_index: int, text: str) -> dict:
+    """Replace one paragraph of an already submitted chunk (e.g. a leftover
+    English word) instead of regenerating the whole chunk. Paragraph count stays
+    aligned by construction; QC and text_sha are recomputed."""
+    job, err = _job(job_id)
+    if err:
+        return err
+    total = len(job["chunks"])
+    if not isinstance(seq, int) or isinstance(seq, bool) or not 0 <= seq < total:
+        return {"ok": False, "error": f"seq must be 0..{total - 1}, got {seq!r}"}
+    rec = job["translations"].get(str(seq))
+    if not rec:
+        return {"ok": False, "error": f"chunk {seq} has no translation yet",
+                "hint": "translate and submit it first, then patch a paragraph"}
+    if not text or not str(text).strip():
+        return {"ok": False, "error": "text is empty"}
+    paras = _paragraphs(rec["text"])
+    if not isinstance(para_index, int) or isinstance(para_index, bool) \
+            or not 0 <= para_index < len(paras):
+        return {"ok": False, "error": f"para_index must be 0..{len(paras) - 1}, got {para_index!r}",
+                "paragraphs": len(paras)}
+    paras[para_index] = str(text).strip()
+    new_text = "\n\n".join(paras)
+    findings = _qc(_paragraphs(job["chunks"][seq]["source"]), new_text,
+                   job["glossary"], job["target_lang"])
+    level = "error" if any(f["level"] == "error" for f in findings) else (
+        "warn" if findings else "ok")
+    rec.update({"text": new_text, "status": level, "findings": findings,
+                "text_sha": _sha(new_text), "patched": True,
+                "at": time.strftime("%Y-%m-%dT%H:%M:%S")})
+    _write(job)
+    return {"ok": True, "ack": True, "seq": seq, "para_index": para_index,
+            "status": level, "findings": findings,
+            "paragraphs": len(paras), "text_sha": rec["text_sha"]}
 
 
 @mcp.tool()

@@ -476,6 +476,52 @@ def main():
     assert rej32["pending_frame"]["source_sha"] == c32["frame"]["source_sha"], rej32["pending_frame"]
     print("PASS R32 rejected frame carries pending_frame:", rej32["pending_frame"]["seq"])
 
+    # R33: a submit hands back the next chunk's source, so one call per chunk suffices
+    j33 = tool("open_job", {"title": "pipeline", "target_lang": "zh-CN", "chunk_chars": 100,
+                            "source_text": "A cold rain began before dawn and did not stop.\n\n"
+                                           "The road turned to mud within the hour.\n\n"
+                                           "By noon the wagon had not moved an inch."})
+    c33 = tool("next_chunk", {"job_id": j33["job_id"]})
+    s33 = tool("submit_translation", {"job_id": j33["job_id"], "frame": c33["frame"],
+                                      "text": "天还没亮就下起冷雨，一直没停。\n\n不到一小时，路就变成了泥浆。"})
+    assert s33["finished"] is False and s33["next_frame"]["seq"] == c33["frame"]["seq"] + 1, s33
+    assert s33["next_source"] and s33["next_para_count"] >= 1, s33
+    print("PASS R33 submit returns next chunk:", s33["next_frame"]["seq"])
+
+    # R34: next_chunks + submit_frames — three chunks per round trip
+    j34 = tool("open_job", {"title": "batch3", "target_lang": "zh-CN", "chunk_chars": 100,
+                            "source_text":
+                            "First paragraph of the batch test, deliberately written long enough "
+                            "to occupy a whole chunk by itself, with no sharing at all.\n\n"
+                            "Second paragraph of the batch test, likewise written long enough to "
+                            "occupy a chunk of its own, kept entirely separate.\n\n"
+                            "Third paragraph of the batch test, again written long enough to stand "
+                            "alone as a single chunk without any sharing.\n\n"
+                            "Fourth paragraph of the batch test, one more long stretch of prose so "
+                            "the job ends up with four chunks in total."})
+    got34 = tool("next_chunks", {"job_id": j34["job_id"], "count": 3})
+    assert got34["count"] == 3 and [f["frame"]["seq"] for f in got34["frames"]] == [0, 1, 2], got34
+    assert got34["frames"][1]["frame"]["prev_source_sha"] == got34["frames"][0]["frame"]["source_sha"], \
+        got34["frames"][1]["frame"]
+    sub34 = tool("submit_frames", {"job_id": j34["job_id"], "frames": [
+        {"frame": got34["frames"][0]["frame"], "text": "批次测试第一段，长度足够。"},
+        {"frame": got34["frames"][1]["frame"], "text": "批次测试第二段，也不算短。"},
+        {"frame": got34["frames"][2]["frame"], "text": "批次测试第三段，依旧很长。"},
+    ]})
+    assert len(sub34["accepted"]) == 3 and not sub34["rejected"], sub34
+    assert sub34["next_frame"]["seq"] == 3 or sub34["finished"] is True, sub34
+    print("PASS R34 batch of 3 in one call:", [a["seq"] for a in sub34["accepted"]])
+
+    # R35: patch one paragraph instead of resubmitting the whole chunk
+    p35 = tool("patch_chunk", {"job_id": j34["job_id"], "seq": 1, "para_index": 0,
+                               "text": "批次测试第二段，改成了这一句。"})
+    assert p35["status"] in ("ok", "warn") and p35["paragraphs"] == 1, p35
+    st35 = tool("job_status", {"job_id": j34["job_id"]})
+    assert st35["integrity"]["ok"] is True, st35["integrity"]
+    bad35 = raw("patch_chunk", {"job_id": j34["job_id"], "seq": 1, "para_index": 9, "text": "越界。"})
+    assert bad35["ok"] is False and "para_index" in bad35["error"], bad35
+    print("PASS R35 patch paragraph keeps integrity:", p35["status"])
+
     proc.terminate()
     print("SMOKE PASS")
 
