@@ -97,7 +97,10 @@ def _write(job: dict) -> None:
     job["done"] = _cursor(job) is None
     p = _job_path(job["id"])
     tmp = p.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(job, ensure_ascii=False, indent=1), encoding="utf-8")
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(json.dumps(job, ensure_ascii=False, indent=1))
+        f.flush()
+        os.fsync(f.fileno())     # a power cut must not leave a half-written job
     os.replace(tmp, p)
 
 
@@ -1052,9 +1055,9 @@ def _export(job: dict, out_path: str = "", fmt: str = "md") -> dict:
             "holes": holes, "integrity": integ, "consistency": cons}
 
 
-def _latest_unfinished() -> dict | None:
-    """Newest job that still has work, so a client never has to remember a job_id."""
-    best, best_key = None, ("", 0.0)
+def _unfinished_jobs() -> list[dict]:
+    """All jobs that still have work, newest first."""
+    out = []
     for jf in _jobs_dir().glob("*.json"):
         try:
             data = json.loads(jf.read_text(encoding="utf-8"))
@@ -1063,10 +1066,17 @@ def _latest_unfinished() -> dict | None:
             continue
         if _cursor(data) is None:
             continue
-        key = (str(data.get("created", "")), mtime)
-        if best is None or key > best_key:
-            best, best_key = data, key
-    return best
+        out.append((_job_brief(data), data, mtime))
+    out.sort(key=lambda t: (str(t[1].get("created", "")), t[2]), reverse=True)
+    return [t[1] for t in out]
+
+
+def _job_brief(job: dict) -> dict:
+    total = len(job["chunks"])
+    done = len(_submitted(job))
+    return {"job_id": job["id"], "title": job.get("title", ""),
+            "progress": f"{done}/{total}", "done": done, "total": total,
+            "updated_at": job.get("updated_at", ""), "deferred": _deferred(job)}
 
 
 def _job_by_ticket(ticket: str) -> tuple[dict | None, dict | None]:
@@ -1181,14 +1191,24 @@ def pull_chunk(job_id: str = "") -> dict:
     """Loop step 1. The server picks the chunk, you translate it.
 
     Returns `ticket` + `source` (+ `para_count`, `glossary`, `prev_tail`).
-    `job_id` may be omitted: the newest unfinished job is used.
+    `job_id` may be omitted: the newest unfinished job is used (if several are
+    unfinished it refuses to guess and lists them).
     After translating, call deliver(ticket=..., text=...)."""
+    resumed = False
     if job_id.strip():
         job, err = _job(job_id)
     else:
-        job = _latest_unfinished()
-        err = None if job else {"ok": False, "error": "no unfinished job",
-                                "hint": "call open_job first, or list_jobs"}
+        cands = _unfinished_jobs()
+        if not cands:
+            job, err = None, {"ok": False, "error": "no unfinished job",
+                              "hint": "call open_job first, or list_jobs"}
+        elif len(cands) > 1:
+            job, err = None, {"ok": False, "error": "ambiguous_job",
+                              "detail": "有多个未完成 job，不替你猜是哪一个",
+                              "candidates": [_job_brief(c) for c in cands],
+                              "hint": "用 pull_chunk(job_id=...) 指定其中一个"}
+        else:
+            job, err, resumed = cands[0], None, True
     if err:
         return err
     job_id = job["id"]
@@ -1205,14 +1225,38 @@ def pull_chunk(job_id: str = "") -> dict:
         return out
     chunk = job["chunks"][idx]
     rec = job["translations"].get(str(idx)) or {}
-    return {"ok": True, "ticket": _ticket(job, idx),
-            "source": chunk["source"], "para_count": chunk["para_count"],
-            "prev_tail": _tail(job["chunks"][idx - 1]["source"]) if idx else "",
-            "glossary": job["glossary"],
-            "progress": f"{done}/{total}",
-            "retry": rec.get("attempts", 0),
-            "findings": rec.get("findings", []),
-            "next": f"把 source 译成 {job['target_lang']}，然后 deliver(ticket={_ticket(job, idx)}, text=译文)"}
+    missing = [i for i in range(total) if str(i) not in job["translations"]]
+    holes = _compact(missing + _deferred(job))
+    last_at = max((r.get("at", "") for r in job["translations"].values()), default="")
+
+    # diagnostic only: a chunk pulled twice within 10 min usually means a second
+    # session is working the same job, and that costs tokens twice
+    now = time.time()
+    pulls = job.setdefault("pulls", {})
+    prev_pull = pulls.get(str(idx)) or {}
+    pulls[str(idx)] = {"n": int(prev_pull.get("n", 0)) + 1, "ts": now}
+    _write(job)
+    warn = ""
+    if prev_pull and now - float(prev_pull.get("ts", 0)) < 600:
+        warn = ("这块 %.0f 分钟前刚被拉取过，可能有另一个会话在翻同一个 job"
+                % ((now - float(prev_pull["ts"])) / 60))
+
+    out = {"ok": True, "ticket": _ticket(job, idx),
+           "source": chunk["source"], "para_count": chunk["para_count"],
+           "prev_tail": _tail(job["chunks"][idx - 1]["source"]) if idx else "",
+           "glossary": job["glossary"],
+           "progress": f"{done}/{total}", "done": done, "total": total,
+           "holes": holes, "last_submit": last_at,
+           "retry": rec.get("attempts", 0),
+           "findings": rec.get("findings", []),
+           "next": f"把 source 译成 {job['target_lang']}，然后 "
+                   f"deliver(ticket={_ticket(job, idx)}, text=译文)"}
+    if resumed or done:
+        out["resumed"] = True
+        out["note"] = f"接着上次继续：{done} 块已落盘" + (f"，缺口 {holes}" if holes else "")
+    if warn:
+        out["warning"] = warn
+    return out
 
 
 @mcp.tool()
@@ -1291,6 +1335,50 @@ def deliver(job_id: str = "", ticket: str = "", text: str = "") -> dict:
                 "glossary": job["glossary"],
                 "next": f"把 source 译成 {job['target_lang']}，然后 "
                         f"deliver(ticket={_ticket(job, nxt)}, text=译文)"})
+    return out
+
+
+@mcp.tool()
+def retry_deferred(job_id: str = "", seqs: list | None = None) -> dict:
+    """Put deferred chunks (failed MAX_ATTEMPTS times, queue had moved on) back in
+    the queue — the repair tool after an interruption. `seqs` omitted means all.
+    Also clears `pulls` bookkeeping so the chunk looks fresh again."""
+    if job_id.strip():
+        job, err = _job(job_id)
+    else:
+        cands = []
+        for p in _jobs_dir().glob("*.json"):
+            try:
+                data = json.loads(p.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if _deferred(data):
+                cands.append((str(data.get("created", "")), p.stat().st_mtime, data))
+        cands.sort(key=lambda t: (t[0], t[1]), reverse=True)
+        if not cands:
+            return {"ok": False, "error": "no job with deferred chunks"}
+        if len(cands) > 1:
+            return {"ok": False, "error": "ambiguous_job",
+                    "candidates": [_job_brief(c[2]) for c in cands],
+                    "hint": "用 retry_deferred(job_id=...) 指定"}
+        job, err = cands[0][2], None
+    if err:
+        return err
+    targets = [i for i in _deferred(job)
+               if seqs is None or i in {int(s) for s in seqs if str(s).isdigit()}]
+    for i in targets:
+        rec = job["translations"].get(str(i))
+        if rec:
+            rec["attempts"] = 0
+            rec["requeued"] = time.strftime("%Y-%m-%dT%H:%M:%S")
+        (job.get("pulls") or {}).pop(str(i), None)
+    if targets:
+        _write(job)
+    out = {"ok": True, "requeued": targets,
+           "progress": f"{len(_submitted(job))}/{len(job['chunks'])}",
+           "holes": _compact([i for i in range(len(job["chunks"]))
+                             if str(i) not in job["translations"]] + _deferred(job))}
+    out.update(_next_prompt(job))
     return out
 
 

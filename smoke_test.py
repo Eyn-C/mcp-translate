@@ -589,19 +589,88 @@ def main():
     # R41: deliver works with the ticket alone — no job_id, no index, no sha
     j41 = tool("open_job", {"title": "ticket-only", "target_lang": "zh-CN",
                             "chunk_chars": 100, "source_text": src37})
-    p41 = tool("pull_chunk", {})
-    assert p41.get("job_id") in (None, j41["job_id"]) and p41["para_count"] == 1, p41
+    p41 = tool("pull_chunk", {"job_id": j41["job_id"]})
+    assert p41["para_count"] == 1 and p41["progress"] == "0/3", p41
     assert re.fullmatch(r"t000\.[0-9a-f]{10}", p41["ticket"]), p41["ticket"]
     d41 = tool("deliver", {"ticket": p41["ticket"],
                            "text": "雾还没散，渡船就离了码头，船上是四个乘客和一条没人认领的狗。"})
-    assert d41["accepted"] is True and d41["progress"].endswith("/3"), d41
+    assert d41["accepted"] is True and d41["progress"] == "1/3", d41
     assert "deliver(ticket=" in d41["next"], d41
     print("PASS R41 deliver by ticket alone:", d41["progress"])
 
-    # R42: pull_chunk with no job_id continues the newest unfinished job
-    p42 = tool("pull_chunk", {})
-    assert p42["ticket"] == d41["ticket"] and p42["source"] == d41["source"], p42
-    print("PASS R42 pull_chunk resumes newest job:", p42["ticket"])
+    # R42: without a job_id the server never guesses between several jobs
+    p42 = raw("pull_chunk", {})
+    if p42.get("error") == "ambiguous_job":
+        ids = [c["job_id"] for c in p42["candidates"]]
+        assert j41["job_id"] in ids and all(c["progress"] for c in p42["candidates"]), p42
+        print("PASS R42 ambiguous resume refused, %d candidates" % len(ids))
+    else:
+        assert p42["ok"] and p42.get("resumed") is True, p42
+        print("PASS R42 single unfinished job resumed:", p42["progress"])
+
+    # R43: kill the server mid-job, restart, resume — same place, same book
+    src43 = "\n\n".join([
+        "The first watch of the night passed without a sound on the eastern wall, "
+        "and the sentries changed over twice before the moon rose.",
+        "Sometime after midnight a single bell rang from the harbour, once, and "
+        "then nothing at all for a very long time.",
+        "The captain came up the stairs with his boots in his hand so that nobody "
+        "would hear him, and stood a while at the rail.",
+        "By dawn the fog had swallowed the whole bay, and the bell was never "
+        "explained, though it was talked about for years."])
+    j43 = tool("open_job", {"title": "crash-resume", "target_lang": "zh-CN",
+                            "chunk_chars": 100, "source_text": src43})
+    assert j43["chunks_total"] == 4, j43
+    zh43 = ["入夜第一班岗，东墙上一声轻响都没有，哨兵换了两次，月亮才升起来。",
+            "半夜过后，港里的一口钟响了一声，然后就很久很久没有动静。",
+            "船长提着靴子上了楼梯，怕人听见，在栏杆边站了一会儿。",
+            "天亮时雾已经吞了整个海湾，那声钟谁也没解释过，却被说了很多年。"]
+    p43 = tool("pull_chunk", {"job_id": j43["job_id"]})
+    d43 = tool("deliver", {"ticket": p43["ticket"], "text": zh43[0]})
+    d43b = tool("deliver", {"ticket": d43["ticket"], "text": zh43[1]})
+    assert d43b["progress"] == "2/4", d43b
+
+    proc.terminate()
+    proc.wait(timeout=10)
+    proc = subprocess.Popen(
+        [sys.executable, str(SERVER)],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        text=True, encoding="utf-8", bufsize=1, env=env,
+    )
+    send(call("initialize", {"protocolVersion": "2025-06-18", "capabilities": {},
+                             "clientInfo": {"name": "smoke-restart", "version": "0"}}))
+    assert recv()["result"]["serverInfo"]["name"] == "mcp-translate"
+    send({"jsonrpc": "2.0", "method": "notifications/initialized"})
+
+    r43 = tool("pull_chunk", {"job_id": j43["job_id"]})
+    assert r43["progress"] == "2/4" and r43["resumed"] is True, r43
+    assert r43["source"] == src43.split("\n\n")[2], r43["source"]
+    assert r43["last_submit"], r43
+    d43c = tool("deliver", {"ticket": r43["ticket"], "text": zh43[2]})
+    d43d = tool("deliver", {"ticket": d43c["ticket"], "text": zh43[3]})
+    assert d43d["finished"] is True, d43d
+    body = Path(d43d["export"]["path"]).read_text(encoding="utf-8")
+    order = [body.index(t) for t in zh43]
+    assert order == sorted(order), order
+    print("PASS R43 restart resumes at 2/4 and finishes in order")
+
+    # R44: a chunk deferred after 3 failures comes back with one program call
+    src44 = ("Anchor chains rattled all night along the quay, and the lamps burned "
+             "low.\n\nNobody on the waterfront slept before the tide turned.")
+    j44 = tool("open_job", {"title": "defer-repair", "target_lang": "zh-CN",
+                            "chunk_chars": 100, "source_text": src44})
+    t44 = tool("pull_chunk", {"job_id": j44["job_id"]})["ticket"]
+    last44 = None
+    for _ in range(3):
+        last44 = tool("deliver", {"ticket": t44, "text": "错的。\n\n还是错的。"})
+    assert last44["accepted"] is False and last44["attempts"] == 3, last44
+    st44 = tool("job_status", {"job_id": j44["job_id"]})
+    assert 0 in st44["deferred"], st44["deferred"]
+    fix44 = tool("retry_deferred", {"job_id": j44["job_id"]})
+    assert fix44["requeued"] == [0], fix44
+    again44 = tool("pull_chunk", {"job_id": j44["job_id"]})
+    assert again44["ticket"] == t44 and again44["retry"] == 0, again44
+    print("PASS R44 retry_deferred requeues:", fix44["requeued"])
 
     proc.terminate()
     print("SMOKE PASS")
