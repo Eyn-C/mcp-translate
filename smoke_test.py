@@ -296,9 +296,11 @@ def main():
     assert s18["status"] == "ok", s18
     print("PASS R18 ru->en:", s18["status"])
 
-    # R19: next_chunk carries the previous chunk's tail forward (context continuity)
+    # R19: next_chunk carries the previous chunk's tail forward in full mode
+    # (lean mode seals exactly these fields — see R66)
     j19 = tool("open_job", {"title": "tail", "target_lang": "zh-CN", "force": True,
-                            "source_text": SRC, "chunk_chars": 200})
+                            "source_text": SRC, "chunk_chars": 200,
+                            "context_mode": "full"})
     assert j19["chunks_total"] >= 3, j19
     c19a = tool("next_chunk", {"job_id": j19["job_id"]})
     assert c19a["index"] == 0, c19a
@@ -1032,6 +1034,39 @@ def main():
     assert {"term": "Calloway", "rendering": "卡洛威"} in promo65, d65
     assert json.loads(gfile.read_text(encoding="utf-8"))["terms"]["Calloway"] == "卡洛威"
     print("PASS R65 finished book teaches the series dictionary:", promo65)
+
+    # R66: nothing the model already translated may come back to it. The client
+    # keeps one assistant message for the whole loop, so the server cannot delete
+    # what it sent — but every later receipt must carry only the chunk still to
+    # be translated, never a summary or a tail of finished work
+    src66 = ("Marlow carried the lamp along the wall and Marlow counted the doors.\n\n"
+             "By midnight Marlow had reached the last door and Marlow set the lamp down.\n\n"
+             "Marlow opened it slowly and Marlow looked in.")
+    j66 = tool("open_job", {"title": "sealed-context", "source_text": src66,
+                            "chunk_chars": 100})
+    assert j66["chunks_total"] == 3, j66
+    p66 = tool("pull_chunk", {"job_id": j66["job_id"]})
+    t66 = "马洛提着灯沿墙走着，马洛数着门。"
+    tool("deliver", {"ticket": p66["ticket"], "text": t66})
+    n66 = tool("next_chunk", {"job_id": j66["job_id"]})
+    for key in ("summary", "prev_translation_tail", "prev_tail"):
+        assert key not in n66, (key, n66.keys())
+    d66 = tool("pull_chunk", {"job_id": j66["job_id"]})
+    blob = json.dumps({"next_chunk": n66, "pull_chunk": d66}, ensure_ascii=False)
+    assert "数着门" not in blob and "提着灯" not in blob, blob[:400]
+    print("PASS R66 lean receipts never repeat translated text:",
+          sorted(set(n66) & {"summary", "prev_tail", "prev_translation_tail"}))
+
+    # R67: full mode still offers the continuity fields — this is a switch, not a
+    # deletion, for clients that ask for them
+    j67 = tool("open_job", {"title": "full-context", "source_text": src66,
+                            "chunk_chars": 100, "context_mode": "full",
+                            "force": True})
+    p67 = tool("pull_chunk", {"job_id": j67["job_id"]})
+    tool("deliver", {"ticket": p67["ticket"], "text": t66})
+    n67 = tool("next_chunk", {"job_id": j67["job_id"]})
+    assert n67["prev_translation_tail"] and n67["summary"], n67
+    print("PASS R67 full mode keeps the continuity fields")
 
     proc.terminate()
 

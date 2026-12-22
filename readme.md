@@ -11,7 +11,7 @@ No fixed language direction: the source script is detected automatically, the ta
 Long-session translation degrades: history dilutes the context, the model imitates its own recent output, compression and truncation drop the style constraints. This server's design:
 
 - **State lives server-side**: chunking, glossary, rolling summary, consistency checks and progress are all deterministic (regex + paragraph statistics, zero model tokens).
-- **Constant context, carried continuity**: each turn the model gets one chunk, the tail of the previous chunk's source and translation, the target language, glossary and summary. The conversation can grow indefinitely without inflating, while pronouns at a chunk boundary still have a referent.
+- **Constant context, sealed**: in the default lean mode each reply carries only the chunk still to translate, the glossary slice it needs, the ticket and progress. `_seal()` strips everything derived from work already done — `summary`, `prev_translation_tail`, `prev_tail` — so the model never reads its own output back and cannot start echoing itself; `context_mode="full"` keeps those continuity fields for clients that want them.
 - **Resumable across sessions**: job state is plain JSON on disk; a new session resumes by `job_id` or via `list_jobs`.
 - **No LLM configuration**: the server never touches a model endpoint. The client's own model is the translation engine.
 
@@ -179,7 +179,7 @@ Consistency is supposed to be a hard constraint enforced by a glossary. Hand tha
 ## Development
 
 ```bash
-python smoke_test.py   # end to end: stdio handshake + main flow + 65 regressions (R1-R65)
+python smoke_test.py   # end to end: stdio handshake + main flow + 67 regressions (R1-R67)
 ```
 
 Files: `server.py` (the MCP server), `smoke_test.py`, `pyproject.toml`, `LICENSE`, `readme-zh.md` (Chinese).

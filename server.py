@@ -1043,11 +1043,12 @@ def _pending_payload(job: dict, nxt: int | None) -> dict:
     so the loop costs one tool call per chunk instead of two."""
     if nxt is None:
         return {"finished": True}
-    return {"finished": False,
-            "next_frame": _frame(job, nxt),
-            "next_source": job["chunks"][nxt]["source"],
-            "next_para_count": job["chunks"][nxt]["para_count"],
-            "next_prev_tail": _tail(job["chunks"][nxt - 1]["source"]) if nxt else ""}
+    return _seal({"finished": False,
+                  "next_frame": _frame(job, nxt),
+                  "next_source": job["chunks"][nxt]["source"],
+                  "next_para_count": job["chunks"][nxt]["para_count"],
+                  "next_prev_tail": _tail(job["chunks"][nxt - 1]["source"]) if nxt else ""},
+                 job)
 
 
 def _lean(job: dict) -> bool:
@@ -1056,6 +1057,26 @@ def _lean(job: dict) -> bool:
     Cross-chunk context is deliberately dropped; the glossary is what keeps
     names and places consistent, so the model need not carry a transcript."""
     return (job.get("context_mode") or "lean") != "full"
+
+
+# Fields whose value is text the model already produced (or the source of a chunk
+# it already translated). Sending them back is pure distraction: the client keeps
+# one assistant message for the whole loop, so the server cannot remove what it
+# already sent — but it can stop sending fresh copies.
+_SEALED_KEYS = ("summary", "prev_translation_tail", "translation_tail",
+                "prev_tail", "next_prev_tail", "translated_so_far")
+
+
+def _seal(payload: dict, job: dict) -> dict:
+    """Lean mode: strip every field derived from already-translated content, so a
+    receipt holds only the chunk still to be translated, the glossary slice it
+    needs, progress and control fields. `full` keeps the continuity fields for
+    clients that want them."""
+    if not _lean(job):
+        return payload
+    for key in _SEALED_KEYS:
+        payload.pop(key, None)
+    return payload
 
 
 def _integrity(job: dict) -> dict:
@@ -1288,21 +1309,22 @@ def next_chunk(job_id: str) -> dict:
         prev_rec = job["translations"].get(str(idx - 1)) or {}
         prev_translation_tail = _tail(prev_rec.get("text", ""))
         prev_status = prev_rec.get("status")
-    return {"ok": True, "job_id": job_id, "index": idx,
-            "chunks_total": len(job["chunks"]),
-            "source": chunk["source"], "para_count": chunk["para_count"],
-            "chars": chunk["chars"], "target_lang": job["target_lang"],
-            "frame": _frame(job, idx),
-            "chunk_sha": _sha(chunk["source"]),
-            "source_head": chunk["source"][:80],
-            "glossary": job["glossary"],
-            "summary": _rolling_summary(job, idx),
-            "style_guide": job["style_guide"],
-            "deferred": _deferred(job),
-            "prev_tail": prev_tail,
-            "prev_translation_tail": prev_translation_tail,
-            "prev_status": prev_status,
-            "open_findings": rec.get("findings", [])}
+    out = {"ok": True, "job_id": job_id, "index": idx,
+           "chunks_total": len(job["chunks"]),
+           "source": chunk["source"], "para_count": chunk["para_count"],
+           "chars": chunk["chars"], "target_lang": job["target_lang"],
+           "frame": _frame(job, idx),
+           "chunk_sha": _sha(chunk["source"]),
+           "source_head": chunk["source"][:80],
+           "glossary": job["glossary"],
+           "summary": _rolling_summary(job, idx),
+           "style_guide": job["style_guide"],
+           "deferred": _deferred(job),
+           "prev_tail": prev_tail,
+           "prev_translation_tail": prev_translation_tail,
+           "prev_status": prev_status,
+           "open_findings": rec.get("findings", [])}
+    return _seal(out, job)
 
 
 @mcp.tool()
@@ -1466,13 +1488,13 @@ def next_chunks(job_id: str, count: int = 3) -> dict:
     frames = []
     for i in idxs:
         rec = job["translations"].get(str(i)) or {}
-        frames.append({"frame": _frame(job, i),
-                       "source": job["chunks"][i]["source"],
-                       "para_count": job["chunks"][i]["para_count"],
-                       "chars": job["chunks"][i]["chars"],
-                       "prev_tail": _tail(job["chunks"][i - 1]["source"]) if i else "",
-                       "glossary": job["glossary"],
-                       "open_findings": rec.get("findings", [])})
+        frames.append(_seal({"frame": _frame(job, i),
+                             "source": job["chunks"][i]["source"],
+                             "para_count": job["chunks"][i]["para_count"],
+                             "chars": job["chunks"][i]["chars"],
+                             "prev_tail": _tail(job["chunks"][i - 1]["source"]) if i else "",
+                             "glossary": job["glossary"],
+                             "open_findings": rec.get("findings", [])}, job))
     return {"ok": True, "finished": False, "count": len(frames), "frames": frames,
             "done": len(_submitted(job)), "total": total,
             "note": "translate every frame, then submit_frames(job_id, "
@@ -2007,8 +2029,8 @@ def pull_chunk(job_id: str = "") -> dict:
     new_names = _new_names(job, idx)
     if new_names:
         out["new_names"] = new_names
-        out["new_names_note"] = ("这些专名还没有定译名：定好后 "
-                                 "add_glossary(job_id, {原词: 译名})，之后每块沿用")
+        out["new_names_note"] = ("这些专名还没有译名，照常译即可（全书用同一个译法），"
+                                 "服务端会从译文里自己记下来，不用填表")
     if others:
         out["other_jobs"] = others
         out["other_jobs_note"] = "还有别的未完成 job；要换任务用 use_job(标题或 id)"
@@ -2022,7 +2044,7 @@ def pull_chunk(job_id: str = "") -> dict:
         for k in ("prev_tail", "note", "other_jobs",
                   "other_jobs_note", "last_submit", "holes"):
             out.pop(k, None)
-    return out
+    return _seal(out, job)
 
 
 @mcp.tool()
@@ -2155,7 +2177,7 @@ def deliver(job_id: str = "", ticket: str = "", text: str = "") -> dict:
         if passed and passed % 10 == 0:
             out["tip"] = (f"已交 {passed} 块；对话历史只会越长越贵，"
                           "开新会话再说一次继续即可无缝接上")
-    return out
+    return _seal(out, job)
 
 
 @mcp.tool()
