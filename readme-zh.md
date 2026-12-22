@@ -231,10 +231,6 @@ python smoke_test.py   # 端到端：stdio 握手 + 主流程 + 85 条回归（R
 | [MCP Python SDK](https://github.com/modelcontextprotocol/python-sdk)（`mcp` 包，© Anthropic, PBC） | MIT | 运行时依赖。server 骨架由它的 `MCPServer`（`FastMCP`）、`@mcp.tool()` 装饰器、stdio 传输提供 |
 | Cherry Studio | 未使用其代码 | 只作为客户端：翻译循环跑在它里面，MCP server 通过它的配置库挂载；README「上下文设置」一节的字段名来自其界面与文档 |
 
-没有做的事，也一并写明：没有把上述项目的源文件 vendor 进 `server.py`；没有复制任何 GPL / AGPL 项目的代码；`server.py` 与 `smoke_test.py` 里的切块、QC、状态机、票据协议都是本仓库自己的实现。
-
-以后若引入任何一段抄来的实现（哪怕只有十几行），规则是：代码处留一行出处注释，本表加一行「文件:行 → 来源 URL → 许可」，并把该许可原文放进 `licenses/`。MIT 只要求保留版权声明与许可文本——作为依赖使用者我们本不额外承担，但一旦真的拷了 SDK 的代码进来，那行版权声明就必须跟着保留。
-
 ## Roadmap
 
 - 术语表导入（tmx）、XLIFF 导出
