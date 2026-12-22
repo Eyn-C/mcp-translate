@@ -21,7 +21,7 @@ Tools:
   add_glossary        add/override glossary terms mid-job
 
 State: one JSON file per job under MCP_TRANSLATE_HOME (default: the per-user
-data area of whatever OS runs it — %LOCALAPPDATA%\mcp-translate\jobs on
+data area of whatever OS runs it — %LOCALAPPDATA%\\mcp-translate\\jobs on
 Windows, ~/Library/Application Support/mcp-translate/jobs on macOS,
 $XDG_DATA_HOME/mcp-translate/jobs on Linux). Plain JSON on purpose: debuggable.
 """
@@ -1057,8 +1057,11 @@ def _qc(src_paras: list[str], trans: str, glossary: dict, target_lang: str,
             continue
         if _term_rendered(trans, term, str(tgt), renderings):
             continue
-        # point at the paragraphs that need the term so a chat client can repair
-        # one paragraph with patch_chunk instead of regenerating the whole chunk
+        # Point at the paragraphs that need the term, but name no tool here. At
+        # deliver time this text is not stored yet, so patch_chunk cannot touch
+        # it; a hint that said "patch_chunk" sent a model off writing scripts to
+        # do a thing the server would always refuse. Each caller says how to act:
+        # a refused chunk is re-delivered whole, an accepted one is patched.
         where = [i for i, p in enumerate(src_paras) if _contains_term(p, term)]
         inside = _covering(trans, str(tgt), renderings)
         findings.append({
@@ -1070,7 +1073,7 @@ def _qc(src_paras: list[str], trans: str, glossary: dict, target_lang: str,
                       + (f" (only inside {'/'.join(inside)})" if inside else ""),
             "term": term, "expected": str(tgt), "para_index": where,
             **({"covered_by": inside} if inside else {}),
-            "repair": "patch_chunk(seq, para_index, text) on the paragraphs above",
+            "repair": f"render {term!r} as {str(tgt)!r} in the paragraphs above",
         })
     src_nws = len(_SPACE.sub("", src_joined))
     tr_nws = len(_SPACE.sub("", trans))
@@ -1859,10 +1862,13 @@ def submit_translation(job_id: str, chunk_index: int = -1, text: str = "",
         _write(job)
         nxt = _cursor(job)
         out = {"ok": True, "ack": False, "status": level, "findings": findings,
+               "fix": _fix_hint(findings, len(paras_src)),
                "attempts": attempts, "verified": bool(chunk_sha.strip()),
                "chunk_index": chunk_index, "chunk_sha": expected_sha,
                "next_index": nxt, "finished": nxt is None,
-               "note": "refused text was not stored; the slot is still empty"}
+               "note": "refused text was not stored; the slot is still empty, so send "
+                       "the whole chunk again on the same frame (patch_chunk has "
+                       "nothing to patch)"}
         if attempts >= MAX_ATTEMPTS:
             out["deferred"] = True
             out["note"] = (f"chunk {chunk_index} deferred after {attempts} tries; "
@@ -1885,9 +1891,6 @@ def submit_translation(job_id: str, chunk_index: int = -1, text: str = "",
         out["glossary_learned"] = picked["learned"]
         out["glossary_confirmed"] = picked["confirmed"]
     out.update(_pending_payload(job, nxt))
-    if level == "error" and attempts >= MAX_ATTEMPTS:
-        out["note"] = (f"chunk {chunk_index} failed {attempts} times and is deferred; "
-                       f"the queue moves on. Resubmit this index any time to retry.")
     return out
 
 
@@ -2687,8 +2690,9 @@ def deliver(job_id: str = "", ticket: str = "", text: str = "") -> dict:
                "findings": findings, "attempts": attempts, "ticket": ticket,
                "progress": f"{len(_submitted(job))}/{total}",
                "fix": hints,
-               "note": "这段没被存下，槽位仍是空的；按 fix 改好后用同一张票再 deliver 一次",
-               "next": "改完用同一张票再 deliver；已接收的块不会被这次尝试改写"}
+               "note": "这段没被存下，槽位仍是空的，patch_chunk 无从下手；"
+                       "按 fix 改好后用同一张票把整块再 deliver 一次",
+               "next": "改完用同一张票再 deliver 同一块；已接收的块不会被这次尝试改写"}
         if attempts >= MAX_ATTEMPTS:
             nxt = _cursor(job)
             out["deferred"] = True

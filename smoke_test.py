@@ -1354,6 +1354,31 @@ def main():
     assert d83c["accepted"] is True, d83c
     print("PASS R83 a wrong-span delivery is refused at the door")
 
+    # R85: a refusal must not point at patch_chunk. The refused text was never
+    # stored, so "patch that paragraph" is a dead end — and a model that reads it
+    # goes off writing scripts to do a thing the server would always refuse. The
+    # way forward is the same ticket, the whole chunk, with the term fixed.
+    j85 = tool("open_job", {"title": "refuse-hint", "chunk_chars": 400,
+                            "glossary": {"Rachel": "瑞秋"},
+                            "source_text": "Rachel sat by the tent door and waited for him.\n\n"
+                                           "Nobody came back that night."})
+    p85 = tool("pull_chunk", {"job_id": j85["job_id"]})
+    d85 = tool("deliver", {"ticket": p85["ticket"],
+                           "text": "蕾切爾坐在帐篷门口等着他。\n\n那一夜没有人回来。"})
+    assert d85["accepted"] is False, d85
+    miss85 = [f for f in d85["findings"] if f.get("kind") == "glossary_miss"]
+    assert miss85 and miss85[0]["expected"] == "瑞秋", d85["findings"]
+    assert "patch_chunk" not in json.dumps(miss85, ensure_ascii=False), miss85
+    assert "瑞秋" in miss85[0]["repair"], miss85[0]
+    assert any("整块重交" in h for h in d85["fix"]), d85.get("fix")
+    dead85 = raw("patch_chunk", {"job_id": j85["job_id"], "seq": 0, "para_index": 0,
+                                 "text": "瑞秋坐在帐篷门口等着他。"})
+    assert dead85["ok"] is False and "no translation" in dead85["error"], dead85
+    d85b = tool("deliver", {"ticket": p85["ticket"],
+                            "text": "瑞秋坐在帐篷门口等着他。\n\n那一夜没有人回来。"})
+    assert d85b["accepted"] is True, d85b
+    print("PASS R85 a refusal points at the same ticket, never at patch_chunk")
+
     # R84: paths follow the platform, not the machine that happened to build it —
     # state under XDG / Application Support / LOCALAPPDATA, deliverables under the
     # documents folder each desktop actually uses (localized on Linux)
