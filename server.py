@@ -48,7 +48,32 @@ APP_HOME = Path(
     )
 )
 JOBS_DIR = APP_HOME / "jobs"
-EXPORTS_DIR = APP_HOME / "exports"
+
+
+def _documents_dir() -> Path:
+    """The user's real Documents folder (it may be redirected, e.g. to E:\\My
+    Documents). Deliverables belong somewhere a human browses, never inside the
+    tool's own workspace."""
+    if os.name == "nt":
+        try:
+            import winreg
+            with winreg.OpenKey(
+                winreg.HKEY_CURRENT_USER,
+                r"Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders",
+            ) as key:
+                val, _ = winreg.QueryValueEx(key, "Personal")
+            p = Path(os.path.expandvars(val))
+            if str(p).strip():
+                return p
+        except (OSError, ImportError, ValueError):
+            pass
+    return Path.home() / "Documents"
+
+
+# Exports are the user-facing product: default to ~/Documents/Translations,
+# overridable with MCP_TRANSLATE_EXPORTS.
+EXPORTS_DIR = Path(os.environ.get("MCP_TRANSLATE_EXPORTS")
+                   or (_documents_dir() / "Translations"))
 
 import sys as _sys
 JOBS_DIR.mkdir(parents=True, exist_ok=True)
@@ -1251,8 +1276,25 @@ def _export(job: dict, out_path: str = "", fmt: str = "md") -> dict:
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(body, encoding="utf-8")
     return {"ok": True, "path": str(out), "exported": len(parts),
+            "message": f"成品已导出：{out}（{fmt}，{len(parts)}/{total} 块）",
             "missing": missing, "flagged": flagged, "unverified": unverified,
             "holes": holes, "integrity": integ, "consistency": cons}
+
+
+def _export_both(job: dict) -> dict:
+    """A finished book is written twice: markdown with a QC header for review,
+    plain text with nothing but the translation for reading or further editing."""
+    md = _export(job, fmt="md")
+    if not md.get("ok"):
+        return md
+    txt = _export(job, fmt="txt")
+    if txt.get("ok"):
+        md["txt_path"] = txt["path"]
+        md["paths"] = [md["path"], txt["path"]]
+        md["message"] = (f"成品已导出到 {Path(md['path']).parent}："
+                         f"{Path(md['path']).name}（带 QC 头）与 "
+                         f"{Path(txt['path']).name}（纯译文）")
+    return md
 
 
 def _all_jobs() -> list[dict]:
@@ -1442,7 +1484,7 @@ def _next_prompt(job: dict) -> dict:
     if nxt is None:
         out = {"finished": True}
         if job.get("auto_export", True):
-            out["export"] = _export(job)
+            out["export"] = _export_both(job)
         return out
     tk = _ticket(job, nxt)
     return {"ticket": tk, "source": job["chunks"][nxt]["source"],
@@ -1492,7 +1534,7 @@ def pull_chunk(job_id: str = "") -> dict:
         out = {"ok": True, "finished": True, "progress": f"{done}/{total}",
                "qc_flagged": flagged}
         if job.get("auto_export", True):
-            out["export"] = _export(job)
+            out["export"] = _export_both(job)
         return out
     chunk = job["chunks"][idx]
     rec = job["translations"].get(str(idx)) or {}
@@ -1634,7 +1676,7 @@ def deliver(job_id: str = "", ticket: str = "", text: str = "") -> dict:
     if nxt is None:
         out["finished"] = True
         if job.get("auto_export", True):
-            out["export"] = _export(job)
+            out["export"] = _export_both(job)
         return out
     out.update({"ticket": _ticket(job, nxt), "source": job["chunks"][nxt]["source"],
                 "para_count": job["chunks"][nxt]["para_count"],

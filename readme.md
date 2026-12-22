@@ -95,7 +95,7 @@ An error-level finding keeps that chunk at the head of the queue: fix it per the
 
 ## Storage
 
-One JSON file per job under `%LOCALAPPDATA%\mcp-translate\jobs\` (plain JSON on purpose — open it and read it). Exports default to `%LOCALAPPDATA%\mcp-translate\exports\`. Override the root with the `MCP_TRANSLATE_HOME` environment variable.
+One JSON file per job under `%LOCALAPPDATA%\mcp-translate\jobs\` (plain JSON on purpose — open it and read it). Exports default to the user's real Documents folder, `Documents\Translations\` (resolved from the shell known folder, so a redirected Documents drive is honoured), and each finished job is written twice: `{job}-export.md` with a QC header and `{job}-export.txt` with nothing but the translation. The export result carries `paths` plus a ready-to-quote `message`; the server also prints that path back on the finishing tool call, so the address reaches the user without them hunting for it. Override the location with `MCP_TRANSLATE_EXPORTS`; override the state root with `MCP_TRANSLATE_HOME`.
 
 ## Install
 

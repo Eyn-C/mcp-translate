@@ -99,7 +99,7 @@ error 级 findings 会让该块留在队首，按 findings 改完重提交同一
 
 ## 存储
 
-`%LOCALAPPDATA%\mcp-translate\jobs\` 下每 job 一个 JSON（故意用纯 JSON，便于直接打开调试）；导出默认落在 `%LOCALAPPDATA%\mcp-translate\exports\`。根目录可用环境变量 `MCP_TRANSLATE_HOME` 覆盖。
+`%LOCALAPPDATA%\mcp-translate\jobs\` 下每 job 一个 JSON（故意用纯 JSON，便于直接打开调试）；导出默认落在用户真正的「文档」目录下的 `Translations\`（读系统的已知文件夹，文档被重定向到别的盘也跟着走），跑完的书一次写两份：`{job}-export.md`（带质检头）和 `{job}-export.txt`（纯译文）。导出结果里带 `paths` 和一句可直接复述的 `message`，收尾那次工具回执也会把地址带回去——地址是回答的一部分，不需要用户自己去翻目录。位置可用 `MCP_TRANSLATE_EXPORTS` 覆盖；状态根目录用 `MCP_TRANSLATE_HOME`。
 
 ## 安装
 

@@ -57,7 +57,8 @@ def main():
     src = Path(TMP) / "src.md"
     src.write_text(SRC + "\n\n" + SRC, encoding="utf-8")
 
-    env = {**os.environ, "MCP_TRANSLATE_HOME": str(Path(TMP) / "state")}
+    env = {**os.environ, "MCP_TRANSLATE_HOME": str(Path(TMP) / "state"),
+           "MCP_TRANSLATE_EXPORTS": str(Path(TMP) / "exports")}
     proc = subprocess.Popen(
         [sys.executable, str(SERVER)],
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -584,7 +585,9 @@ def main():
                            "text": "没人说话；那条狗走到船头，望着前方灰蒙蒙的一片。"})
     assert d40["finished"] is True and d40["progress"] == "3/3", d40
     assert Path(d40["export"]["path"]).exists(), d40.get("export")
-    print("PASS R40 finish auto-exports:", Path(d40["export"]["path"]).name)
+    assert Path(d40["export"]["txt_path"]).exists(), d40.get("export")
+    print("PASS R40 finish auto-exports:", Path(d40["export"]["path"]).name,
+          "+", Path(d40["export"]["txt_path"]).name)
 
     # R41: deliver works with the ticket alone — no job_id, no index, no sha
     j41 = tool("open_job", {"title": "ticket-only", "target_lang": "zh-CN", "force": True,
@@ -727,6 +730,7 @@ def main():
     import threading
     home48 = tempfile.mkdtemp(prefix="r48-", dir=TMP)
     os.environ["MCP_TRANSLATE_HOME"] = home48
+    os.environ["MCP_TRANSLATE_EXPORTS"] = str(Path(home48) / "exports")
     sys.path.insert(0, str(HOME))
     import importlib
     srv = importlib.import_module("server")
