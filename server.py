@@ -599,6 +599,21 @@ def _integrity(job: dict) -> dict:
 
 # ---------------------------------------------------------------- tools
 
+def _recent_source_files(limit: int = 8) -> list[dict]:
+    """Recent chat attachments, so a client never has to invent a path. Only used
+    to enrich a 'file not found' reply."""
+    base = Path(os.environ.get("APPDATA", "")) / "CherryStudio" / "Data" / "Files"
+    if not base.exists():
+        return []
+    out = []
+    files = [p for ext in ("*.txt", "*.md") for p in base.glob(ext)]
+    for p in sorted(files, key=lambda q: q.stat().st_mtime, reverse=True)[:limit]:
+        st = p.stat()
+        out.append({"path": str(p), "kb": round(st.st_size / 1024),
+                    "modified": time.strftime("%m-%d %H:%M", time.localtime(st.st_mtime))})
+    return out
+
+
 @mcp.tool()
 def open_job(title: str, source_text: str = "", source_path: str = "",
              target_lang: str = "zh-CN", style_guide: str = "",
@@ -646,7 +661,10 @@ def open_job(title: str, source_text: str = "", source_path: str = "",
     if source_path:
         p = Path(source_path)
         if not p.exists():
-            return {"ok": False, "error": f"file not found: {source_path}"}
+            return {"ok": False, "error": f"file not found: {source_path}",
+                    "recent_files": _recent_source_files(),
+                    "hint": "把 recent_files 里最像的那条 path 传进来，"
+                            "或者直接把正文作为 source_text 传入"}
         text = p.read_text(encoding="utf-8", errors="replace")
     else:
         text = source_text
