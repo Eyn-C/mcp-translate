@@ -48,6 +48,10 @@ APP_HOME = Path(
 JOBS_DIR = APP_HOME / "jobs"
 EXPORTS_DIR = APP_HOME / "exports"
 
+import sys as _sys
+JOBS_DIR.mkdir(parents=True, exist_ok=True)
+print(f"[mcp-translate] home={APP_HOME} jobs={JOBS_DIR}", file=_sys.stderr, flush=True)
+
 mcp = FastMCP("mcp-translate")
 
 
