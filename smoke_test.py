@@ -1481,12 +1481,14 @@ def main():
                             "chunk_chars": 4000,
                             "glossary": {"Winters": "温特斯"}})
     p93 = tool("pull_chunk", {"job_id": j93["job_id"]})
-    miss93 = "他在天亮前走到谷仓喂了马，那时田里的雾还很浓。"
-    text93 = "\n\n".join([miss93] * 6)
-    d93a = tool("deliver", {"ticket": p93["ticket"], "text": text93})
-    d93b = tool("deliver", {"ticket": p93["ticket"], "text": text93})
+    miss93 = ["他在天亮前走到谷仓喂了马，那时田里的雾还很浓。",
+              "天亮前他去了谷仓，雾还压在田上，他把马喂了。",
+              "他赶在日出前到谷仓喂马，田野上的雾还没有散。"]
+    text93 = ["\n\n".join([m] * 6) for m in miss93]
+    d93a = tool("deliver", {"ticket": p93["ticket"], "text": text93[0]})
+    d93b = tool("deliver", {"ticket": p93["ticket"], "text": text93[1]})
     assert d93a.get("accepted") is False and d93b.get("accepted") is False, (d93a, d93b)
-    d93c = tool("deliver", {"ticket": p93["ticket"], "text": text93})
+    d93c = tool("deliver", {"ticket": p93["ticket"], "text": text93[2]})
     assert d93c.get("accepted") is True and d93c.get("forced") is True, d93c
     assert d93c.get("status") == "warn", d93c
     assert any(f.get("forced") and f.get("term") == "Winters"
@@ -1518,6 +1520,52 @@ def main():
     assert st94.get("forced") == "" and st94.get("deferred") == [0], st94
     assert st94.get("holes") == "0", st94
     print("PASS R91 the third delivery is stored and flagged, a placeholder still is not")
+
+    # R93: the same bytes again is not a new attempt. Chunk 1 of volume three was
+    # refused twice on the same text_sha — the model had nothing new to say, and
+    # the second refusal bought another full regeneration and nothing else.
+    src93 = ("\n\n".join(["Winters walked down to the barn before dawn and fed the "
+                          "horses while the fog still lay thick on the fields."] * 6))
+    j95 = tool("open_job", {"title": "same-bytes-twice", "source_text": src93,
+                            "chunk_chars": 4000,
+                            "glossary": {"Winters": "温特斯"}})
+    p95 = tool("pull_chunk", {"job_id": j95["job_id"]})
+    same95 = "\n\n".join(["他在天亮前走到谷仓喂了马，那时田里的雾还很浓。"] * 6)
+    d95a = tool("deliver", {"ticket": p95["ticket"], "text": same95})
+    assert d95a.get("accepted") is False, d95a
+    d95b = tool("deliver", {"ticket": p95["ticket"], "text": same95})
+    assert d95b.get("accepted") is True and d95b.get("forced") is True, d95b
+    assert "内容没变" in (d95b.get("message") or ""), d95b
+    st95 = tool("job_status", {"job_id": j95["job_id"]})
+    assert st95["retried_chunks"][0]["attempts"] == 2, st95   # one refusal, not two
+
+    # ... but the same bytes with a structural problem still is not stored: a
+    # wrong paragraph count does not become right by being repeated
+    j96 = tool("open_job", {"title": "same-bytes-structural",
+                            "source_text": "\n\n".join(
+                                ["Carl drove the truck up the hill past the oak and "
+                                 "stopped to check the load on the bed."] * 6),
+                            "chunk_chars": 4000,
+                            "glossary": {"Carl": "卡尔"}})
+    p96 = tool("pull_chunk", {"job_id": j96["job_id"]})
+    for _ in range(2):
+        tool("deliver", {"ticket": p96["ticket"], "text": "卡尔把卡车开上山坡。"})
+    d96 = tool("deliver", {"ticket": p96["ticket"], "text": "卡尔把卡车开上山坡。"})
+    assert d96.get("accepted") is False and d96.get("deferred") is True, d96
+
+    # R94: a name that is also a place gets told the convention instead of being
+    # made to invent a second transliteration
+    j97 = tool("open_job", {"title": "homograph", "source_text":
+                            "They pressed on into Avery. Avery waved from the porch.",
+                            "chunk_chars": 4000, "glossary": {"Avery": "艾弗里"}})
+    p97 = tool("pull_chunk", {"job_id": j97["job_id"]})
+    d97 = tool("deliver", {"ticket": p97["ticket"],
+                           "text": "他们继续往前，进了那座镇子。有人在门廊上挥了挥手。"})
+    assert d97.get("accepted") is False, d97
+    fix97 = " ".join(d97.get("fix") or [])
+    assert "同一拼写用同一译法" in fix97, d97
+    print("PASS R93 identical bytes are not a new attempt, structure still is; "
+          "R94 a homograph is told the convention")
 
     # R84: paths follow the platform, not the machine that happened to build it —
     # state under XDG / Application Support / LOCALAPPDATA, deliverables under the

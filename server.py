@@ -1165,6 +1165,24 @@ def _force(findings: list[dict]) -> list[dict]:
             for f in findings]
 
 
+def _stuck(job: dict, seq, text: str) -> bool:
+    """Byte-for-byte the text that was just refused. The model had its turn to
+    change something and changed nothing, so a second refusal buys another wait
+    and another identical delivery — chunk 1 of volume three spent two rounds
+    exactly that way (3,129 chars, the same sha twice)."""
+    rej = (job.get("rejects") or {}).get(str(seq)) or []
+    return bool(rej) and rej[-1].get("text_sha") == _sha(text)
+
+
+def _name_only(findings: list[dict]) -> bool:
+    """Every complaint left is about a name. Names are the one thing the server
+    cannot adjudicate: the same spelling can be a girl and a town, and only a
+    reader knows which one this paragraph means. Structure it can judge, so
+    structure still gets refused."""
+    errs = [f for f in findings if f.get("level") == "error"]
+    return bool(errs) and all(f.get("kind") == "glossary_miss" for f in errs)
+
+
 def _is_possessive(term: str) -> bool:
     return term.strip().endswith(("'s", "’s"))
 
@@ -1958,8 +1976,9 @@ def submit_translation(job_id: str, chunk_index: int = -1, text: str = "",
     level = "error" if any(f["level"] == "error" for f in findings) else (
         "warn" if findings else "ok")
     forced = False
-    if level == "error" and _spent(job, chunk_index) and \
-            not _far_too_short(job["chunks"][chunk_index], text):
+    if level == "error" and not _far_too_short(job["chunks"][chunk_index], text) and (
+            _spent(job, chunk_index) or
+            (_stuck(job, chunk_index, text) and _name_only(findings))):
         forced = True
         findings = _force(findings)
         level = "warn"
@@ -1968,7 +1987,7 @@ def submit_translation(job_id: str, chunk_index: int = -1, text: str = "",
         _write(job)
         nxt = _cursor(job)
         out = {"ok": True, "ack": False, "status": level, "findings": findings,
-               "fix": _fix_hint(findings, len(paras_src)),
+               "fix": _fix_hint(findings, len(paras_src), paras_src),
                "attempts": attempts, "verified": bool(chunk_sha.strip()),
                "chunk_index": chunk_index, "chunk_sha": expected_sha,
                "next_index": nxt, "finished": nxt is None,
@@ -2604,7 +2623,8 @@ def _wrong_span(job: dict, seq, text: str, floor: int = 150,
     return None
 
 
-def _fix_hint(findings: list[dict], para_count: int) -> list[str]:
+def _fix_hint(findings: list[dict], para_count: int,
+              src_paras: list[str] | None = None) -> list[str]:
     """Turn QC findings into instructions, so rework is mechanical."""
     hints = []
     for f in findings:
@@ -2617,11 +2637,35 @@ def _fix_hint(findings: list[dict], para_count: int) -> list[str]:
             where = f.get("para_index") or []
             hints.append(f'第 {where} 段里把 {f.get("term")!r} 译成 {f.get("expected")!r}，'
                          f'整块重交一次（被拒的译文没有落盘，patch 无从下手）')
+            if src_paras and _also_a_place(src_paras, str(f.get("term") or "")):
+                # the same spelling is both a name and a place here, and no
+                # dictionary can say which one this paragraph means
+                hints.append(f"{f.get('term')!r} 在本书里既是人名也是地名，"
+                             f"同一拼写用同一译法就行（{f.get('expected')!r}），"
+                             f"靠上下文区分，不必为地名另起一个音译")
         elif kind == "wrong_span":
             hints.append(f.get("detail", "") + " —— 重交时请译 ticket 里这一块的 source")
         else:
             hints.append(f.get("detail") or str(kind))
     return hints
+
+
+_PLACE_CUES = re.compile(r"\b(?:in|into|to|at|near|from|through|across|around|"
+                         r"outside|toward|towards)\s+$", re.IGNORECASE)
+
+
+def _also_a_place(src_paras: list[str], term: str) -> bool:
+    """Does this book use `term` as a place as well as a person? "pressed on into
+    Avery", "only when Avery dropped away behind them" — a preposition in front
+    is the cheap signal, and it is enough to stop the server from demanding a
+    second transliteration it can never define."""
+    if not term:
+        return False
+    for p in src_paras:
+        for m in re.finditer(r"(?<![A-Za-z0-9])" + re.escape(term) + r"(?![A-Za-z0-9])", p):
+            if _PLACE_CUES.search(p[max(0, m.start() - 14):m.start()]):
+                return True
+    return False
 
 
 def _next_prompt(job: dict) -> dict:
@@ -2805,7 +2849,9 @@ def deliver(job_id: str = "", ticket: str = "", text: str = "") -> dict:
     level = "error" if any(f["level"] == "error" for f in findings) else (
         "warn" if findings else "ok")
     forced = False
-    if level == "error" and _spent(job, seq) and not _far_too_short(chunk, norm):
+    stuck = _stuck(job, seq, norm)
+    if level == "error" and not _far_too_short(chunk, norm) and (
+            _spent(job, seq) or (stuck and _name_only(findings))):
         forced = True
         findings = _force(findings)
         level = "warn"
@@ -2816,7 +2862,7 @@ def deliver(job_id: str = "", ticket: str = "", text: str = "") -> dict:
     if level == "error":
         attempts = _reject(job, seq, norm, findings, secs)
         _write(job)
-        hints = _fix_hint(findings, chunk["para_count"])
+        hints = _fix_hint(findings, chunk["para_count"], src_paras)
         out = {"ok": True, "accepted": False, "status": level,
                "findings": findings, "attempts": attempts, "ticket": ticket,
                "progress": f"{len(_submitted(job))}/{total}",
@@ -2845,8 +2891,10 @@ def deliver(job_id: str = "", ticket: str = "", text: str = "") -> dict:
            "progress": f"{len(_submitted(job))}/{total}"}
     if forced:
         out["forced"] = True
-        out["message"] = ("第三次仍没过，按规则收下了：偏差留在 findings 里，"
-                          "导出头会统计。只改这一段用 patch_chunk，不必整块重来。")
+        out["message"] = (
+            ("同一份文本又交了一次，内容没变——再拒下去只会再等一轮，已按规则收下："
+             if stuck else "第三次仍没过，按规则收下了：")
+            + "偏差留在 findings 里，导出头会统计。只改这一段用 patch_chunk，不必整块重来。")
     if findings:
         out["findings"] = findings
     if repaired:
