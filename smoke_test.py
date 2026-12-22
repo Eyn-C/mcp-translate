@@ -1664,6 +1664,37 @@ def main():
     assert weak103 and weak103[0]["term"] == "Ranger" and weak103[0]["rendered"] == 1, weak103
     print("PASS R97 mentions are counted as words, not as substrings")
 
+    # R98: "the two Winters girls" is a household, not a bare surname. Chinese
+    # writes 温特斯家的两姐妹; the refusal should say so instead of just repeating
+    # the dictionary entry, or the model regenerates the same paragraph.
+    j104 = tool("open_job", {"title": "household-refuse",
+                             "source_text": ("There were several other children in the "
+                                             "water and the two Winters girls had soon "
+                                             "made fast friends."),
+                             "chunk_chars": 4000, "glossary": {"Winters": "温特斯"}})
+    p104 = tool("pull_chunk", {"job_id": j104["job_id"]})
+    d104 = tool("deliver", {"ticket": p104["ticket"],
+                            "text": "水里还有另外几个孩子，两个女孩很快就成了好朋友。"})
+    assert d104.get("accepted") is False, d104
+    assert any("家" in h and "温特斯" in h for h in d104["fix"]), d104["fix"]
+    d104b = tool("deliver", {"ticket": p104["ticket"],
+                             "text": "水里还有另外几个孩子，温特斯家两姐妹很快就成了好朋友。"})
+    assert d104b.get("accepted") is True, d104b
+    print("PASS R98 a household mention is explained, not just repeated")
+
+    # R99: 公羊皮卡 is the Ram pickup, not a new name for it
+    j105 = tool("open_job", {"title": "ram-truck",
+                             "source_text": ("They loaded the Ram with insulation and "
+                                             "the Ram sagged on its springs."),
+                             "chunk_chars": 4000, "glossary": {"Ram": "公羊"}})
+    p105 = tool("pull_chunk", {"job_id": j105["job_id"]})
+    d105 = tool("deliver", {"ticket": p105["ticket"],
+                            "text": "他们把隔热材料装上公羊皮卡，公羊皮卡压得弹簧都塌了。"})
+    assert d105.get("accepted") is True, d105
+    cons105 = tool("check_consistency", {"job_id": j105["job_id"]})
+    assert cons105["swapped"] == [], cons105
+    print("PASS R99 a category word after the name is not a rename")
+
     # R84: paths follow the platform, not the machine that happened to build it —
     # state under XDG / Application Support / LOCALAPPDATA, deliverables under the
     # documents folder each desktop actually uses (localized on Linux)

@@ -1335,7 +1335,7 @@ def _term_rendered(trans: str, term: str, tgt: str, others=None) -> bool:
 _NAME_GLUE = frozenset("说问道喊叫答想让看走来去到在把被给跟和与还就这那的了着过是不没也都又而但")
 # Category words that attach to a name without renaming it: the Ram *truck* is
 # 公羊车, and a ranger station is 护林站; neither is a new proper noun.
-_NAME_CATEGORY = frozenset("车卡船站队号家桥厂店村镇县州城楼宅院室门窗")
+_NAME_CATEGORY = frozenset("车卡船站队号家桥厂店村镇县州城楼宅院室门窗皮")
 
 
 def _never_bare(src: str, trans: str, term: str, tgt: str,
@@ -1617,12 +1617,18 @@ def _consistency(job: dict, limit: int = 20) -> dict:
 
 
 def _stray_chunks(job: dict) -> list[dict]:
-    """Chunks whose translation still carries latin words, worst first."""
+    """Chunks whose translation still carries latin words, worst first — with the
+    paragraph numbers, so the leftovers can be fixed one paragraph at a time
+    instead of regenerating the whole chunk."""
     out = []
     for i in _submitted(job):
-        words = _stray_latin(job["translations"][str(i)]["text"])
-        if words:
-            out.append({"chunk": i, "count": len(words), "words": words[:12]})
+        text = job["translations"][str(i)]["text"]
+        words = _stray_latin(text)
+        if not words:
+            continue
+        paras = [n for n, p in enumerate(_paragraphs(text)) if _stray_latin(p)]
+        out.append({"chunk": i, "count": len(words), "words": words[:12],
+                    "paras": paras})
     out.sort(key=lambda s: -s["count"])
     return out
 
@@ -2745,15 +2751,22 @@ def _fix_hint(findings: list[dict], para_count: int,
             hints.append(f'第 {where} 段里把 {f.get("term")!r} 译成 {f.get("expected")!r}，'
                          f'整块重交一次（被拒的译文没有落盘，patch 无从下手）')
             if src_paras and _also_a_place(src_paras, str(f.get("term") or "")):
-                term_q = json.dumps(str(f.get("term") or ""), ensure_ascii=False)
                 # the same spelling is both a name and a place here, and no
                 # dictionary can say which one this paragraph means
+                term_q = json.dumps(str(f.get("term") or ""), ensure_ascii=False)
                 hints.append(f"{f.get('term')!r} 在本书里既是人名也是地名，"
                              f"同一拼写用同一译法就行（{f.get('expected')!r}），"
                              f"靠上下文区分，不必为地名另起一个音译；"
                              f"确实要另起，就在 deliver 里声明 "
                              f"notes=[{{\"term\": {term_q}, \"as\": \"你的译法\", "
                              f"\"why\": \"镇名\"}}]，服务端会记进导出头")
+            if src_paras and _refers_to_a_household(src_paras, str(f.get("term") or "")):
+                # "the two Winters girls", "the younger Winters": Chinese says
+                # 温特斯家的两姐妹 and the bare surname never comes up alone
+                hints.append(f"这一段是「{f.get('term')} 家」的说法（the two … girls / "
+                             f"the younger … / the … clan），写成「{f.get('expected')}家的……」"
+                             f"、「{f.get('expected')}家两姐妹」就算译到，"
+                             f"不必让姓氏单独出现")
         elif kind == "wrong_span":
             hints.append(f.get("detail", "") + " —— 重交时请译 ticket 里这一块的 source")
         else:
@@ -2775,6 +2788,31 @@ def _also_a_place(src_paras: list[str], term: str) -> bool:
     for p in src_paras:
         for m in re.finditer(r"(?<![A-Za-z0-9])" + re.escape(term) + r"(?![A-Za-z0-9])", p):
             if _PLACE_CUES.search(p[max(0, m.start() - 14):m.start()]):
+                return True
+    return False
+
+
+_FAMILY_AFTER = re.compile(r"\s*(?:'s)?\s+(?:family|clan|household|kin)\b", re.IGNORECASE)
+_FAMILY_BEFORE = re.compile(r"\b(?:the|his|her|their|both|two|three|four|younger|elder|"
+                            r"older|little|older)\s+(?:\w+\s+){0,2}$", re.IGNORECASE)
+_KIN_AFTER = re.compile(r"\s+(?:girls|boys|children|kids|brothers|sisters|clan|family|"
+                        r"parents|folks)\b", re.IGNORECASE)
+
+
+def _refers_to_a_household(src_paras: list[str], term: str) -> bool:
+    """Is this a surname standing for a family rather than one person? "the two
+    Winters girls", "the remainder of the Winters clan", "the younger Winters" —
+    Chinese says 温特斯家的两姐妹 and never repeats the bare surname there, so a
+    translation that drops the name is still talking about the same people."""
+    if not term:
+        return False
+    for p in src_paras:
+        for m in re.finditer(r"(?<![A-Za-z0-9])" + re.escape(term) + r"(?![A-Za-z0-9])", p):
+            tail = p[m.end():m.end() + 16]
+            head = p[max(0, m.start() - 24):m.start()]
+            if _FAMILY_AFTER.match(tail) or _KIN_AFTER.match(tail):
+                return True
+            if _FAMILY_BEFORE.search(head):
                 return True
     return False
 
