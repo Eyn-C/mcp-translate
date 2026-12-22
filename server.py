@@ -2,16 +2,20 @@
 
 Form A: the agent (e.g. the model inside Cherry Studio) does the translating;
 this server owns the deterministic state machine: chunking, glossary, rolling
-summary, consistency checks, progress bookkeeping. The model is handed at most
-one chunk + summary + glossary per turn, so conversation length cannot degrade
-translation quality, and job state survives across sessions.
+summary, cross-chunk consistency checks, progress bookkeeping. The model is
+handed one chunk plus the previous chunk's tail, a summary and the glossary per
+turn, so conversation length cannot degrade translation quality, and job state
+survives across sessions.
 
 Tools:
   open_job            start (or resume) a translation job; chunks source server-side
-  next_chunk          fetch the current pending chunk with context
+                      and returns mined name candidates for the glossary
+  next_chunk          fetch the pending chunk with context: previous chunk tail,
+                      previous translation tail, rolling summary, glossary
   submit_translation  submit a chunk's translation; server runs QC checks
-  job_status          progress and per-chunk status
+  job_status          progress, per-chunk status, consistency summary
   list_jobs           list known jobs (resume without remembering the title)
+  check_consistency   audit glossary rendering across all submitted chunks
   export_job          export finished translation (md/txt)
   add_glossary        add/override glossary terms mid-job
 
@@ -118,6 +122,154 @@ def build_chunks(text: str, max_chars: int) -> list[list[str]]:
     if cur:
         chunks.append(cur)
     return chunks
+
+
+# ---------------------------------------------------------------- continuity
+
+TAIL_CHARS = 200  # how much of the previous chunk is handed back as context
+
+
+def _tail(text: str, n: int = TAIL_CHARS) -> str:
+    """Last n characters of `text`, nudged forward to a word boundary so an
+    excerpt never starts mid-word (spaced scripts only)."""
+    t = (text or "").strip()
+    if not t or len(t) <= n:
+        return t
+    cut = t[-n:]
+    if re.match(r"[A-Za-z0-9]", cut[0]) and re.match(r"[A-Za-z0-9]", t[-n - 1]):
+        sp = cut.find(" ")
+        if -1 < sp < 40:
+            cut = cut[sp + 1:]
+    return cut.strip()
+
+
+# ---------------------------------------------------------------- name mining
+
+# A novel drifts because names are discovered mid-flight; hand the model the
+# candidate list up front so the glossary can be filled before chunk 0.
+_LATIN_STOP = frozenset("""
+a an the and but or nor so yet for if then than that this these those there
+here he she it they we you i his her its their our your my me us them him
+when while after before once until because though although since as at by in
+on of to from with without into over under about above below between during
+one two three four five six seven eight nine ten first second third last next
+yes no not now still even only just also very well oh ah
+mr mrs ms miss sir madam lord lady king queen prince princess captain doctor
+god father mother brother sister son daughter
+what who whom whose how every each some any all another other others such same
+much many more most few less nothing something anything everything nobody
+somebody anybody everyone someone anyone again ever never always often
+sometimes twice maybe perhaps please thanks sorry okay hello good great fine
+right wrong true false let may might shall should would could must can will
+been being was were are is am has have had do does did done
+""".split())
+
+_NAME_TOKEN = re.compile(r"[A-Z][a-z][A-Za-z'\u2019\-]+")
+_NAME_PHRASE = re.compile(
+    r"(?:[Tt]he |[Aa] |[Aa]n )?[A-Z][a-z]+(?: (?:of|de|van|von|del) )?[A-Z][a-z]+"
+)
+
+_CJK_SURNAMES = frozenset(
+    "赵钱孙李周吴郑王冯陈蒋沈韩杨朱秦许何吕施张孔曹严华金魏陶姜谢邹苏潘葛范彭"
+    "鲁韦马苗方俞任袁柳鲍史唐薛雷贺倪汤殷罗毕郝安常傅齐康伍余顾孟黄穆萧尹姚邵"
+    "汪毛贝明戴宋庞熊纪舒屈项祝董梁杜阮蓝闵席季贾路江童颜郭梅盛林钟徐邱骆高夏"
+    "蔡田樊胡凌霍虞万卢莫房解应丁邓单包石崔龚程邢裴陆荣翁惠储段富巫焦巴牧山谷"
+    "车侯全班秋仲伊宫宁仇甘厉祖武刘景詹龙叶黎白蒲从索赖卓屠蒙池乔翟谭姬申桂牛"
+    "边燕浦尚农温庄晏柴瞿阎慕连茹艾容向古易廖居衡步都耿满弘匡国文寇广东欧沃利"
+    "越隆师巩聂晁融冷辛那简饶曾沙养鞠丰巢关相查后荆红游权盖益桓"
+)
+_HAN_CHAR = re.compile(r"[\u4e00-\u9fff]")
+
+
+def _sentence_start(src: str, pos: int) -> bool:
+    """True when only whitespace/quotes separate `pos` from a sentence break.
+    Capitalised words that only ever sit there are usually not names."""
+    i = pos - 1
+    while i >= 0 and src[i] in " \t\r\n\"'\u201c\u2018":
+        i -= 1
+    return i < 0 or src[i] in ".!?;:\u3002\uff01\uff1f"
+
+
+def _name_candidates(chunks: list[dict], glossary: dict | None = None,
+                     limit: int = 40) -> list[dict]:
+    """Heuristic proper-noun mining over the whole source, no model spend.
+
+    latin: capitalised tokens (3+ chars) and two-word capitalised phrases,
+    minus a stoplist of sentence-initial words.
+    han:   2/3-char strings starting with a common surname.
+    Returns [{name, count, first_chunk, script, in_glossary}] sorted by count.
+    """
+    glossary = glossary or {}
+    lowered = {str(k).lower() for k in glossary}
+    counts: dict[str, int] = {}
+    first: dict[str, int] = {}
+    midsentence: dict[str, int] = {}
+    script_of: dict[str, str] = {}
+
+    for ch in chunks:
+        idx, src = ch["index"], ch["source"]
+        for m in _NAME_TOKEN.finditer(src):
+            tok = m.group(0)
+            if "'" in tok or "\u2019" in tok:
+                base = re.sub(r"['\u2019]s$", "", tok)
+                if base == tok:  # contraction (He'd, That's), not a possessive
+                    continue
+                tok = base
+            if len(tok) < 3 or tok.lower() in _LATIN_STOP:
+                continue
+            counts[tok] = counts.get(tok, 0) + 1
+            first.setdefault(tok, idx)
+            script_of[tok] = "latin"
+            if not _sentence_start(src, m.start()):
+                midsentence[tok] = midsentence.get(tok, 0) + 1
+        for m in _NAME_PHRASE.finditer(src):
+            tok = m.group(0).strip()
+            words = tok.lower().split()
+            if all(w in _LATIN_STOP for w in words):
+                continue
+            counts[tok] = counts.get(tok, 0) + 1
+            first.setdefault(tok, idx)
+            script_of[tok] = "latin"
+            if not _sentence_start(src, m.start()):
+                midsentence[tok] = midsentence.get(tok, 0) + 1
+
+    # han: surname + 1..2 following han chars
+    for ch in chunks:
+        idx, src = ch["index"], ch["source"]
+        n = len(src)
+        for i in range(n - 1):
+            if src[i] not in _CJK_SURNAMES or not _HAN_CHAR.match(src[i + 1]):
+                continue
+            two = src[i:i + 2]
+            counts[two] = counts.get(two, 0) + 1
+            first.setdefault(two, idx)
+            script_of.setdefault(two, "han")
+            if i + 2 < n and _HAN_CHAR.match(src[i + 2]):
+                three = src[i:i + 3]
+                counts[three] = counts.get(three, 0) + 1
+                first.setdefault(three, idx)
+                script_of.setdefault(three, "han")
+
+    # A 3-char han candidate is only believable when the extra character mostly
+    # tags along with its 2-char prefix: "张三丰" repeats, "张三走" does not.
+    han3 = {c for c, n in counts.items()
+            if len(c) == 3 and c[0] in _CJK_SURNAMES and n >= 2
+            and counts.get(c[:2], 0) and n / counts[c[:2]] >= 0.5}
+    out = []
+    for name, cnt in counts.items():
+        script = script_of.get(name, "latin")
+        if script == "han":
+            if len(name) == 2:
+                if cnt < 3 or any(c.startswith(name) for c in han3):
+                    continue
+            elif name not in han3:
+                continue
+        elif cnt < 3 or not midsentence.get(name):
+            continue  # rare, or never used mid-sentence: likely not a name
+        out.append({"name": name, "count": cnt, "first_chunk": first[name],
+                    "script": script, "in_glossary": name.lower() in lowered})
+    out.sort(key=lambda d: (-d["count"], d["first_chunk"], d["name"]))
+    return out[:limit]
 
 
 # ---------------------------------------------------------------- QC checks
@@ -315,16 +467,52 @@ def _rolling_summary(job: dict, idx: int, limit: int = 240) -> str:
     return " / ".join(parts)[:limit]
 
 
+def _consistency(job: dict, limit: int = 20) -> dict:
+    """Cross-chunk glossary pass: for every term, which submitted chunks used a
+    different rendering. Catches drift introduced before the term was added,
+    which per-chunk QC at submit time can never see."""
+    total = len(job["chunks"])
+    glossary = job.get("glossary") or {}
+    added = job.get("glossary_added") or {}
+    sources = [c["source"].lower() for c in job["chunks"]]
+    trans = job["translations"]
+    drift: list[dict] = []
+    pending: set[int] = set()
+    for term, tgt in glossary.items():
+        hits = [i for i in range(total) if _contains_term(sources[i], term)]
+        if not hits:
+            continue
+        pending.update(i for i in hits if str(i) not in trans)
+        bad = [i for i in hits if str(i) in trans
+               and not _contains_term(trans[str(i)]["text"], str(tgt))]
+        if not bad:
+            continue
+        stamp = added.get(term, "")
+        drift.append({
+            "term": term, "expected": str(tgt), "chunks": bad,
+            "added_at": stamp,
+            "submitted_before_term_existed": [i for i in bad
+                                              if stamp and trans[str(i)].get("at", "") <= stamp],
+        })
+    return {"terms_checked": len(glossary),
+            "drift": drift[:limit],
+            "drift_terms": len(drift),
+            "drift_chunks": sorted({i for d in drift for i in d["chunks"]}),
+            "pending_chunks": sorted(pending),
+            "clean": not drift}
+
+
 # ---------------------------------------------------------------- tools
 
 @mcp.tool()
 def open_job(title: str, source_text: str = "", source_path: str = "",
              target_lang: str = "zh-CN", style_guide: str = "",
-             glossary: dict | None = None, chunk_chars: int = 1200) -> dict:
+             glossary: dict | None = None, chunk_chars: int = 4000) -> dict:
     """Open (or resume) a translation job. Provide source_text OR source_path.
-    Chunks the source at paragraph boundaries server-side. A finished job is
-    never resumed: the same title starts a fresh job once the old one is done.
-    Re-opening an unfinished job with the same title resumes it."""
+    Chunks the source at paragraph boundaries server-side (default 4000 chars:
+    fewer round trips on a long book). A finished job is never resumed: the same
+    title starts a fresh job once the old one is done. Re-opening an unfinished
+    job with the same title resumes it."""
     if not title.strip():
         return {"ok": False, "error": "title is required"}
     if chunk_chars < 100:
@@ -336,9 +524,23 @@ def open_job(title: str, source_text: str = "", source_path: str = "",
         except (OSError, ValueError):
             continue  # skip corrupt job files instead of failing the whole call
         if data.get("title") == title and _cursor(data) is not None:
+            merged: list[str] = []
+            if glossary:
+                incoming = {str(k): str(v) for k, v in glossary.items() if str(k).strip()}
+                merged = [k for k, v in incoming.items()
+                          if (data.get("glossary") or {}).get(k) != v]
+                if merged:
+                    data.setdefault("glossary", {}).update({k: incoming[k] for k in merged})
+                    data.setdefault("glossary_added", {}).update(
+                        {k: time.strftime("%Y-%m-%dT%H:%M:%S") for k in merged})
+                    _write(data)
             return {"ok": True, "job_id": data["id"], "resumed": True,
                     "chunks_total": len(data["chunks"]),
                     "next_index": _cursor(data),
+                    "glossary_size": len(data.get("glossary") or {}),
+                    "glossary_merged": sorted(merged),
+                    "name_candidates": data.get("name_candidates")
+                    or _name_candidates(data["chunks"], data.get("glossary")),
                     "note": "unfinished job with same title resumed"}
 
     if bool(source_text) == bool(source_path):
@@ -354,14 +556,16 @@ def open_job(title: str, source_text: str = "", source_path: str = "",
         return {"ok": False, "error": "source is empty"}
 
     chunks = build_chunks(text, chunk_chars)
+    now = time.strftime("%Y-%m-%dT%H:%M:%S")
     job = {
         "id": uuid.uuid4().hex[:10],
         "title": title,
         "target_lang": target_lang,
         "style_guide": style_guide,
         "glossary": glossary or {},
+        "glossary_added": {k: now for k in (glossary or {})},
         "chunk_chars": chunk_chars,
-        "created": time.strftime("%Y-%m-%dT%H:%M:%S"),
+        "created": now,
         "done": False,
         "chunks": [{"index": i, "source": "\n\n".join(paras),
                     "para_count": len(paras),
@@ -369,10 +573,13 @@ def open_job(title: str, source_text: str = "", source_path: str = "",
                    for i, paras in enumerate(chunks)],
         "translations": {},
     }
+    job["name_candidates"] = _name_candidates(job["chunks"], job["glossary"])
     _write(job)
     return {"ok": True, "job_id": job["id"], "resumed": False,
             "chunks_total": len(chunks), "next_index": 0,
-            "note": "loop: next_chunk -> translate -> submit_translation"}
+            "name_candidates": job["name_candidates"],
+            "note": "loop: next_chunk -> translate -> submit_translation; "
+                    "put the recurring names into glossary before chunk 0"}
 
 
 @mcp.tool()
@@ -393,6 +600,13 @@ def next_chunk(job_id: str) -> dict:
                            f"resubmitting the same index)" if flagged else "")}
     chunk = job["chunks"][idx]
     rec = job["translations"].get(str(idx)) or {}
+    prev_tail = prev_translation_tail = ""
+    prev_status = None
+    if idx > 0:
+        prev_tail = _tail(job["chunks"][idx - 1]["source"])
+        prev_rec = job["translations"].get(str(idx - 1)) or {}
+        prev_translation_tail = _tail(prev_rec.get("text", ""))
+        prev_status = prev_rec.get("status")
     return {"ok": True, "job_id": job_id, "index": idx,
             "chunks_total": len(job["chunks"]),
             "source": chunk["source"], "para_count": chunk["para_count"],
@@ -400,6 +614,9 @@ def next_chunk(job_id: str) -> dict:
             "glossary": job["glossary"],
             "summary": _rolling_summary(job, idx),
             "style_guide": job["style_guide"],
+            "prev_tail": prev_tail,
+            "prev_translation_tail": prev_translation_tail,
+            "prev_status": prev_status,
             "open_findings": rec.get("findings", [])}
 
 
@@ -452,11 +669,15 @@ def job_status(job_id: str) -> dict:
     submitted = _submitted(job)
     flagged = [i for i in submitted if job["translations"][str(i)].get("status") != "ok"]
     cursor = _cursor(job)
+    cons = _consistency(job)
     return {"ok": True, "title": job["title"], "done": len(submitted), "total": total,
             "missing": [i for i in range(total) if str(i) not in job["translations"]],
             "qc_flagged": flagged, "deferred": _deferred(job),
             "next_index": cursor, "finished": cursor is None,
-            "clean": cursor is None and not flagged}
+            "clean": cursor is None and not flagged,
+            "consistency": {"clean": cons["clean"], "drift_terms": cons["drift_terms"],
+                            "drift_chunks": cons["drift_chunks"],
+                            "pending_chunks": cons["pending_chunks"]}}
 
 
 @mcp.tool()
@@ -481,6 +702,44 @@ def list_jobs() -> dict:
 
 
 @mcp.tool()
+def check_consistency(job_id: str) -> dict:
+    """Cross-chunk glossary audit. For every glossary term, report the chunks
+    whose source contains it but whose submitted translation uses a different
+    rendering, plus chunks where the term still awaits translation. Use it
+    after add_glossary, and before export_job on a long job."""
+    job, err = _job(job_id)
+    if err:
+        return err
+    cons = _consistency(job)
+    out = {"ok": True, "job_id": job_id, "title": job["title"],
+           "terms_checked": cons["terms_checked"], "drift": cons["drift"],
+           "drift_chunks": cons["drift_chunks"],
+           "pending_chunks": cons["pending_chunks"], "clean": cons["clean"]}
+    if not cons["clean"]:
+        out["hint"] = ("resubmit the drifting chunks with the agreed rendering; "
+                       "check_consistency is read-only and never rewrites text")
+    return out
+
+
+def _compact(nums: list[int], limit: int = 4) -> str:
+    """[7,8,9,20,21,30] -> '7-9, 20-21, 30' (head) or a count when long."""
+    if not nums:
+        return ""
+    runs: list[str] = []
+    start = prev = nums[0]
+    for n in nums[1:]:
+        if n == prev + 1:
+            prev = n
+            continue
+        runs.append(f"{start}-{prev}" if prev > start else str(start))
+        start = prev = n
+    runs.append(f"{start}-{prev}" if prev > start else str(start))
+    if len(runs) > limit:
+        return f"{len(nums)} chunks ({runs[0]} … {runs[-1]})"
+    return ", ".join(runs)
+
+
+@mcp.tool()
 def export_job(job_id: str, out_path: str = "", fmt: str = "md") -> dict:
     """Concatenate submitted translations in chunk order and write to disk.
     Chunks still at error level are exported too but reported in `flagged`."""
@@ -496,16 +755,19 @@ def export_job(job_id: str, out_path: str = "", fmt: str = "md") -> dict:
     parts = [job["translations"][str(i)]["text"].strip()
              for i in range(total) if str(i) in job["translations"]]
     body = "\n\n".join(parts)
+    cons = _consistency(job)
     if fmt == "md":
         body = f"# {job['title']}\n\n> exported {time.strftime('%Y-%m-%d %H:%M:%S')}; " \
                f"{len(parts)}/{total} chunks" + \
-               (f"; missing {missing}" if missing else "") + \
-               (f"; qc flagged {flagged}" if flagged else "") + "\n\n" + body
+               (f"; missing {_compact(missing)}" if missing else "") + \
+               (f"; qc flagged {_compact(flagged)}" if flagged else "") + \
+               (f"; glossary drift in chunks {_compact(cons['drift_chunks'])}" if not cons["clean"] else "") + \
+               "\n\n" + body
     out = Path(out_path) if out_path else EXPORTS_DIR / f"{job['id']}-export.{fmt}"
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(body, encoding="utf-8")
     return {"ok": True, "path": str(out), "exported": len(parts),
-            "missing": missing, "flagged": flagged}
+            "missing": missing, "flagged": flagged, "consistency": cons}
 
 
 @mcp.tool()
@@ -518,6 +780,8 @@ def add_glossary(job_id: str, pairs: dict) -> dict:
     if not clean:
         return {"ok": False, "error": "pairs is empty"}
     job["glossary"].update(clean)
+    job.setdefault("glossary_added", {}).update(
+        {k: time.strftime("%Y-%m-%dT%H:%M:%S") for k in clean})
     _write(job)
     return {"ok": True, "glossary_size": len(job["glossary"]), "added": sorted(clean)}
 

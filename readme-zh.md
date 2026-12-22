@@ -11,7 +11,7 @@
 长会话翻译会退化：上下文被历史译文稀释、模型模仿最近的文本模式、压缩/截断丢掉风格约束。本 server 的设计：
 
 - **状态服务端化**：切块、术语表、滚动摘要、一致性校验、进度全部由 server 确定性执行（正则 + 段落统计，不花模型 tokens）。
-- **上下文恒定**：模型每轮只拿到「一块原文 + 目标语言 + 术语表 + 前文摘要」，对话再长也不膨胀。
+- **上下文恒定且有衔接**：模型每轮只拿到「一块原文 + 上一块原文尾部 + 上一块译文尾部 + 目标语言 + 术语表 + 前文摘要」，对话再长也不膨胀，同时块首的代词仍有指代对象。
 - **跨会话续翻**：job 状态落盘 JSON，新会话凭 `job_id` 或 `list_jobs` 恢复，治"新会话失忆"。
 - **零 LLM 配置**：server 不碰任何模型 endpoint；代理（如 Cherry Studio 里的模型）自己就是翻译引擎。
 
@@ -19,15 +19,27 @@
 
 | 工具 | 作用 |
 | --- | --- |
-| `open_job` | 开一个翻译 job：服务端按段落边界切块；同名**未完成** job 自动续用，已完成的不复用、会开新 job |
-| `next_chunk` | 取当前待翻块（原文 + 段落数 + 目标语言 + 术语表 + 前文滚动摘要 + 上次未过的 findings） |
+| `open_job` | 开一个翻译 job：服务端按段落边界切块（默认 `chunk_chars=4000`），并返回**挖掘出的人名/地名候选**，便于在第 0 块之前就把术语表填好；同名**未完成** job 自动续用并合并新传入的术语表，已完成的不复用 |
+| `next_chunk` | 取当前待翻块（原文 + 段落数 + 目标语言 + 术语表 + 前文滚动摘要 + 上一块原文尾部/译文尾部/状态 + 上次未过的 findings） |
 | `submit_translation` | 提交某块译文；服务端跑确定性 QC 后入库、推进指针 |
-| `job_status` | 进度、缺失块、逐块 QC 状态、deferred 块 |
+| `job_status` | 进度、缺失块、逐块 QC 状态、deferred 块、一致性摘要 |
 | `list_jobs` | 列出所有 job（id/标题/进度），新会话不必记得 job_id |
-| `export_job` | 导出成品（md/txt），并报告缺失块与 QC 未过块 |
+| `check_consistency` | 跨块审计每个术语：列出源文含该词、但译文用了别的译法的块（含"术语是后补的、前面块早于它"的情况） |
+| `export_job` | 导出成品（md/txt），并报告缺失块、QC 未过块与术语漂移 |
 | `add_glossary` | 中途补术语 |
 
 所有工具在 job 不存在时返回 `{"ok": false, "error": "job not found: ..."}`，不会抛异常。
+
+## 长篇小说里的人名/地名一致性
+
+四个机制，全部在服务端：
+
+1. **`open_job` 挖名字** —— 拉丁文取大写词与两词短语，中日韩按「姓氏 + 1~2 字」取 2/3 字串；再用出现次数、停用词表、"必须出现过句中出现"三重过滤，返回 `name_candidates`（含 `count`、`first_chunk`、`in_glossary`）。开工前把高频项写进 `glossary`，第一次出现就不是猜的。
+2. **`next_chunk` 跨块衔接** —— `prev_tail`（上一块原文末 200 字）、`prev_translation_tail`（上一块译文末 200 字）、`prev_status`。块首的代词、省略主语不再丢失指代对象。
+3. **`submit_translation` 逐块 QC** —— `glossary_miss` 会把"该译名缺失或换了个说法"判成 error 级，把该块留在队首。
+4. **`check_consistency` 跨块审计**（`job_status` 给摘要，`export_job` 自动附带）—— 逐块 QC 只看得见当前块，中途补的术语管不到前面的块。这个检查会遍历每个含该术语的块，列出译法不一致的块，并用 `submitted_before_term_existed` 标出"提交时间早于术语加入时间"的那些。
+
+术语表以源文写法为键，所以别名（`Arron`、`Ron`）要各写一条、指向同一译法。
 
 ## 确定性 QC（submit_translation 时执行）
 
@@ -91,18 +103,20 @@ pip install -e .        # 或：uv sync / pip install "mcp>=1.2.0"
 ```
 你是分段翻译助手。工作流：
 1. open_job(title, source_text 或 source_path, target_lang, glossary 可选)
-2. 循环：next_chunk(job_id) → 只翻译返回的那一块（段落数必须等于 para_count，
-   段间用空行；译成返回的 target_lang；遵守 glossary 与 summary）
+2. 先把 name_candidates 里反复出现的名字用 add_glossary 补进术语表，再开始翻第 0 块
+3. 循环：next_chunk(job_id) → 只翻译返回的那一块（段落数必须等于 para_count，
+   段间用空行；译成返回的 target_lang；遵守 glossary、summary 与 prev_tail 的衔接）
    → submit_translation(job_id, chunk_index, 译文)
-3. submit_translation 返回 error 级 findings 时，按 findings 修改后重提交同一块
-4. next_chunk 返回 finished 后调用 export_job 出成品
+4. submit_translation 返回 error 级 findings 时，按 findings 修改后重提交同一块
+5. 导出前跑一次 check_consistency，把 drift_chunks 里的块重提交
+6. next_chunk 返回 finished 后调用 export_job 出成品
 每轮只处理一块，不要整篇连翻。
 ```
 
 ## 开发
 
 ```bash
-python smoke_test.py   # 端到端：stdio 握手 + 主流程 + 18 条回归（R1–R18）
+python smoke_test.py   # 端到端：stdio 握手 + 主流程 + 25 条回归（R1–R25）
 ```
 
 文件：`server.py`（MCP server）、`smoke_test.py`、`pyproject.toml`、`LICENSE`、`readme.md`（英文）。
@@ -113,5 +127,6 @@ python smoke_test.py   # 端到端：stdio 握手 + 主流程 + 18 条回归（R
 
 ## Roadmap
 
-- 术语表导入（tmx）、XLIFF 导出、译后一致性 lint
+- 术语表导入（tmx）、XLIFF 导出
+- 常驻 `bible` 字段（人物卡/语气规则，每轮注入）
 - 可选的并发 job 锁

@@ -11,7 +11,7 @@ No fixed language direction: the source script is detected automatically, the ta
 Long-session translation degrades: history dilutes the context, the model imitates its own recent output, compression and truncation drop the style constraints. This server's design:
 
 - **State lives server-side**: chunking, glossary, rolling summary, consistency checks and progress are all deterministic (regex + paragraph statistics, zero model tokens).
-- **Constant context**: each turn the model gets one chunk + target language + glossary + summary of the preceding chunks. The conversation can grow indefinitely without inflating.
+- **Constant context, carried continuity**: each turn the model gets one chunk, the tail of the previous chunk's source and translation, the target language, glossary and summary. The conversation can grow indefinitely without inflating, while pronouns at a chunk boundary still have a referent.
 - **Resumable across sessions**: job state is plain JSON on disk; a new session resumes by `job_id` or via `list_jobs`.
 - **No LLM configuration**: the server never touches a model endpoint. The client's own model is the translation engine.
 
@@ -19,15 +19,27 @@ Long-session translation degrades: history dilutes the context, the model imitat
 
 | Tool | Purpose |
 | --- | --- |
-| `open_job` | Start a job: chunks the source at paragraph boundaries. Re-opening an **unfinished** job with the same title resumes it; a finished job is never reused, a new one starts instead |
-| `next_chunk` | Fetch the current pending chunk (source + paragraph count + target language + glossary + rolling summary + findings from the last failed attempt) |
+| `open_job` | Start a job: chunks the source at paragraph boundaries (default `chunk_chars=4000`) and returns **mined name candidates** (recurring proper nouns) so the glossary can be filled before chunk 0. Re-opening an **unfinished** job with the same title resumes it and merges any new glossary; a finished job is never reused |
+| `next_chunk` | Fetch the current pending chunk (source + paragraph count + target language + glossary + rolling summary + previous chunk's source tail / translation tail / status + findings from the last failed attempt) |
 | `submit_translation` | Submit a chunk translation; the server runs deterministic QC, stores it and advances the pointer |
-| `job_status` | Progress, missing chunks, per-chunk QC status, deferred chunks |
+| `job_status` | Progress, missing chunks, per-chunk QC status, deferred chunks, consistency summary |
 | `list_jobs` | List all jobs (id/title/progress) so a new session need not remember job ids |
-| `export_job` | Export the result (md/txt), reporting missing and QC-flagged chunks |
+| `check_consistency` | Audit every glossary term across all submitted chunks and report chunks whose rendering drifted (including chunks translated before the term was added) |
+| `export_job` | Export the result (md/txt), reporting missing chunks, QC-flagged chunks and glossary drift |
 | `add_glossary` | Add or override glossary terms mid-job |
 
 Every tool answers `{"ok": false, "error": "job not found: ..."}` for an unknown job instead of raising.
+
+## Keeping names consistent in a long novel
+
+Four mechanisms, all server-side:
+
+1. **Name mining at `open_job`** — capitalised tokens and two-word phrases (latin sources) or surname-anchored 2/3-character strings (han sources), filtered by frequency, a stoplist and "must also appear mid-sentence", returned as `name_candidates` with `count`, `first_chunk` and `in_glossary`. Feed the recurring ones into `glossary` before translating chunk 0, so the first occurrence is not a guess.
+2. **Boundary continuity in `next_chunk`** — `prev_tail` (last 200 chars of the previous chunk's source), `prev_translation_tail` (last 200 chars of its translation) and `prev_status`. Pronouns and elided subjects at a chunk start keep their antecedent.
+3. **Per-chunk QC on `submit_translation`** — `glossary_miss` turns a missing or different rendering into an error-level finding that keeps the chunk at the head of the queue.
+4. **Cross-chunk audit `check_consistency`** (also summarised by `job_status`, applied by `export_job`) — per-chunk QC can only see the chunk it is given, so a term added mid-job never re-checks the earlier chunks. This pass walks every chunk containing the term and lists the submitted translations that use another rendering, plus `submitted_before_term_existed` for the ones that predate the term.
+
+Glossary entries are keyed on the source string, so add every alias you care about (`Arron`, `Ron`) as separate entries pointing at the same rendering.
 
 ## Deterministic QC (runs on submit_translation)
 
@@ -91,19 +103,22 @@ You can also skip packaging and run `python server.py` directly as a stdio serve
 ```
 You are a chunked translation assistant. Workflow:
 1. open_job(title, source_text or source_path, target_lang, glossary optional)
-2. Loop: next_chunk(job_id) -> translate only the returned chunk (paragraph count must
+2. Put every recurring item from name_candidates into glossary via add_glossary before
+   translating chunk 0
+3. Loop: next_chunk(job_id) -> translate only the returned chunk (paragraph count must
    equal para_count; separate paragraphs with a blank line; translate into the returned
-   target_lang; honour glossary and summary)
+   target_lang; honour glossary, summary and prev_tail continuity)
    -> submit_translation(job_id, chunk_index, translation)
-3. If submit_translation returns error-level findings, revise and resubmit the same chunk
-4. When next_chunk returns finished, call export_job
+4. If submit_translation returns error-level findings, revise and resubmit the same chunk
+5. Run check_consistency before export; resubmit any chunk listed in drift_chunks
+6. When next_chunk returns finished, call export_job
 One chunk per turn — never translate the whole document in one go.
 ```
 
 ## Development
 
 ```bash
-python smoke_test.py   # end to end: stdio handshake + main flow + 18 regressions (R1-R18)
+python smoke_test.py   # end to end: stdio handshake + main flow + 25 regressions (R1-R25)
 ```
 
 Files: `server.py` (the MCP server), `smoke_test.py`, `pyproject.toml`, `LICENSE`, `readme-zh.md` (Chinese).
@@ -114,5 +129,6 @@ Files: `server.py` (the MCP server), `smoke_test.py`, `pyproject.toml`, `LICENSE
 
 ## Roadmap
 
-- Glossary import (tmx), XLIFF export, post-translation consistency lint
+- Glossary import (tmx), XLIFF export
+- A persistent `bible` field for character sheets / tone rules injected every turn
 - Optional locking for concurrent jobs

@@ -4,8 +4,8 @@ build-backend = "hatchling.build"
 
 [project]
 name = "mcp-translate"
-version = "0.2.0"
-description = "Chunked translation state machine for MCP clients: server-side chunking, glossary, rolling summary, deterministic QC, resumable jobs."
+version = "0.3.0"
+description = "Chunked translation state machine for MCP clients: server-side chunking, name mining, glossary, cross-chunk consistency audit, deterministic QC, resumable jobs."
 readme = "readme.md"
 requires-python = ">=3.10"
 license = { text = "MIT" }

@@ -83,7 +83,8 @@ def main():
     send(call("tools/list"))
     names = {t["name"] for t in recv()["result"]["tools"]}
     assert {"open_job", "next_chunk", "submit_translation", "job_status",
-            "export_job", "add_glossary", "list_jobs"} <= names, names
+            "export_job", "add_glossary", "list_jobs",
+            "check_consistency"} <= names, names
     print("PASS tools/list:", sorted(names))
 
     def raw(name, args):
@@ -292,6 +293,95 @@ def main():
                                       "text": "The river was quiet that night."})
     assert s18["status"] == "ok", s18
     print("PASS R18 ru->en:", s18["status"])
+
+    # R19: next_chunk carries the previous chunk's tail forward (context continuity)
+    j19 = tool("open_job", {"title": "tail", "target_lang": "zh-CN",
+                            "source_text": SRC, "chunk_chars": 200})
+    assert j19["chunks_total"] >= 3, j19
+    c19a = tool("next_chunk", {"job_id": j19["job_id"]})
+    assert c19a["index"] == 0, c19a
+    assert c19a["prev_tail"] == "" and c19a["prev_translation_tail"] == "", c19a
+    first_src = c19a["source"]
+    zh19 = ("城墙已在这里立了三百年，没有人记得是谁建造的。商人付了过路钱，"
+            "士兵在它的阴影里睡觉，孩子们在门口玩耍。")
+    s19 = tool("submit_translation", {"job_id": j19["job_id"], "chunk_index": 0, "text": zh19})
+    assert s19["status"] in ("ok", "warn"), s19
+    c19b = tool("next_chunk", {"job_id": j19["job_id"]})
+    assert c19b["index"] == 1, c19b
+    assert c19b["prev_tail"] == first_src.strip(), c19b["prev_tail"]
+    assert c19b["prev_translation_tail"].endswith("孩子们在门口玩耍。"), c19b["prev_translation_tail"]
+    assert c19b["prev_status"] == s19["status"], c19b["prev_status"]
+    print("PASS R19 prev chunk tail carried:", len(c19b["prev_tail"]), "src /",
+          len(c19b["prev_translation_tail"]), "tgt chars")
+
+    # R20: latin name mining gives the glossary a target list up front
+    src20 = ("Arrons walked to the Wall at dawn.\n\n"
+             "Arrons met Mira beside the gate.\n\n"
+             "The Wall was cold that morning. Mira said nothing.\n\n"
+             "At dusk Mira and Arrons climbed the old stair.")
+    j20 = tool("open_job", {"title": "names", "target_lang": "zh-CN", "source_text": src20})
+    n20 = {c["name"]: c for c in j20["name_candidates"]}
+    assert n20.get("Arrons", {}).get("count") == 3, n20
+    assert n20["Arrons"]["first_chunk"] == 0, n20["Arrons"]
+    assert "Mira" in n20 and n20["Mira"]["script"] == "latin", n20
+    assert "The" not in n20 and "the" not in n20, n20
+    print("PASS R20 latin name candidates:", sorted(n20))
+
+    # R21: han name mining (surname + n-gram), noise suffix rejected
+    src21 = "张三走进了城门。张三看见了李四。李四没有说话，张三也没有。\n\n" + \
+            "张三把伞收起来，李四站在门边等他。"
+    j21 = tool("open_job", {"title": "cjk-names", "target_lang": "en", "source_text": src21})
+    n21 = {c["name"]: c for c in j21["name_candidates"]}
+    assert "张三" in n21 and "李四" in n21, n21
+    assert "张三走" not in n21, n21
+    print("PASS R21 han name candidates:", sorted(n21))
+
+    # R22: check_consistency finds a chunk whose rendering drifted
+    p22 = "Arrons opened the old gate and looked east, where the road ran on past the mill."
+    src22 = "\n\n".join([p22,
+                         "Then Arrons waited by the river for a long while, watching the last light fail over the water.",
+                         "By dusk Arrons had left the gate behind."])
+    j22 = tool("open_job", {"title": "drift", "target_lang": "zh-CN", "source_text": src22,
+                            "glossary": {"Arrons": "阿伦"}, "chunk_chars": 100})
+    assert j22["chunks_total"] == 3, j22
+    ok22 = tool("submit_translation", {"job_id": j22["job_id"], "chunk_index": 0,
+                                       "text": "阿伦推开那扇旧城门，朝东望去，路一直延伸到磨坊以外更远的地方。"})
+    bad22 = tool("submit_translation", {"job_id": j22["job_id"], "chunk_index": 1,
+                                        "text": "阿龙在河边一直等到天光散尽，也没有离开。"})
+    assert bad22["status"] == "error", bad22
+    cons22 = tool("check_consistency", {"job_id": j22["job_id"]})
+    d22 = {d["term"]: d for d in cons22["drift"]}
+    assert cons22["clean"] is False and d22["Arrons"]["chunks"] == [1], cons22
+    assert cons22["pending_chunks"] == [2], cons22
+    print("PASS R22 drift detected:", d22["Arrons"]["chunks"])
+
+    # R23: a term added after submission flags the chunks that predate it
+    tool("add_glossary", {"job_id": j22["job_id"], "pairs": {"Arrons": "阿伦纳斯"}})
+    cons23 = tool("check_consistency", {"job_id": j22["job_id"]})
+    d23 = {d["term"]: d for d in cons23["drift"]}["Arrons"]
+    assert set(d23["chunks"]) == {0, 1}, d23
+    assert set(d23["submitted_before_term_existed"]) == {0, 1}, d23
+    print("PASS R23 late term flags earlier chunks:", d23["submitted_before_term_existed"])
+
+    # R24: job_status summarises consistency; export reports and marks drift
+    st24 = tool("job_status", {"job_id": j22["job_id"]})
+    assert st24["consistency"]["clean"] is False, st24
+    assert set(st24["consistency"]["drift_chunks"]) == {0, 1}, st24
+    out24 = tool("export_job", {"job_id": j22["job_id"],
+                                "out_path": str(Path(TMP) / "drift.md")})
+    assert out24["consistency"]["clean"] is False, out24["consistency"]
+    head24 = Path(TMP, "drift.md").read_text(encoding="utf-8")[:400]
+    assert "glossary drift in chunks" in head24, head24
+    print("PASS R24 status/export expose drift")
+
+    # R25: resuming a job merges the glossary instead of silently dropping it
+    j25 = tool("open_job", {"title": "resume-merge", "target_lang": "zh-CN",
+                            "source_text": "Mira stood by the gate.\n\nThe gate was old."})
+    r25 = tool("open_job", {"title": "resume-merge", "glossary": {"Mira": "米拉"}})
+    assert r25["resumed"] is True and r25["glossary_merged"] == ["Mira"], r25
+    c25 = tool("next_chunk", {"job_id": r25["job_id"]})
+    assert c25["glossary"].get("Mira") == "米拉", c25
+    print("PASS R25 resume merges glossary:", r25["glossary_merged"])
 
     proc.terminate()
     print("SMOKE PASS")
