@@ -112,7 +112,7 @@ You can also skip packaging and run `python server.py` directly as a stdio serve
   "mcpServers": {
     "translate": {
       "command": "python",
-      "args": ["G:\\Cherry Studio\\aiWorkspace\\mcp-translate\\server.py"],
+      "args": ["G:\\Cherry Studio\\DBworkspace\\mcp-translate\\server.py"],
       "env": {},
       "disabled": false,
       "autoApprove": ["open_job", "next_chunk", "job_status", "list_jobs"]
