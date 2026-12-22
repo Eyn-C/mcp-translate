@@ -37,6 +37,9 @@ from pathlib import Path
 
 import mcp.types as types
 
+# MCPServer/FastMCP, Context and the sampling API come from the MCP Python SDK
+# (MIT, © Anthropic, PBC) — a runtime dependency, not vendored code. See
+# "Credits and third-party code" in readme.md.
 try:  # mcp >= 2
     from mcp.server.mcpserver import Context
     from mcp.server.mcpserver import MCPServer as FastMCP
