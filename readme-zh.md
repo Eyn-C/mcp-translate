@@ -150,17 +150,40 @@ deliver(ticket, 译文)         ← 程序清洗 + QC + 决定下一步
 新书：open_job(title=书名, source_path=文件路径, target_lang="zh-CN")
 接着翻：pull_chunk()
 
-之后反复：把返回的 source 译成中文 → deliver(ticket=上一步返回的 ticket, text=译文)，直到 finished: true。
-要换到另一本书：use_job(书名)。
+之后反复：把返回的 source 译成中文 → deliver(ticket=上一步返回的 ticket, text=译文)。
+回执带 paused:true 时，只回一句「继续」，不要再调用工具。
+收到 finished: true 时，把回执里 export.message 的成品地址原样告诉用户。
+换书：use_job(书名)。
 不要解释，不要写脚本。
 ```
 
 提示词里**没有任何 job 编号**：哪本书"当前"由磁盘上的 `current.json` 指针决定（`open_job`/`use_job` 写它），新会话一进来 `pull_chunk()` 就知道该翻哪本。
 
+## 上下文设置：把客户端上下文关到最小（强烈建议）
+
+**翻译的一致性靠 MCP 的术语表解决，不靠聊天上下文。** 这个 server 把模型需要的一切都随回执下发——本块原文、段数、本块涉及的术语切片、尚无译名的专名、票、进度——模型不必记住任何东西，也不必看见前面译过什么。所以接入聊天型客户端时，请把助手的上下文关到最小：
+
+```json
+"contextSettings": {
+  "enabled": true,
+  "truncateThreshold": 50000,
+  "maxMessages": 1,
+  "compress": { "enabled": false, "thresholdPercent": 80 }
+}
+```
+
+再把任务的 `pause_every` 设成 4–8 块。服务端每交付 N 块就返回 `paused: true`，用户回一句「继续」即开新一轮；客户端按上面的设置只带这一句，前面整段历史被丢弃。
+
+**为什么必须这样做。** 上下文一长，模型要同时干四件事：读历史、猜接续、记住前文的译法、还要翻译。注意力被摊薄，长文翻译最先垮的就是这个。具体表现为：称谓和属格漂移、句尾突然换语气、段落被合并或整段漏掉、输出里混进原文摘抄；极端时会陷入重复生成——实测见过模型连续写十几行「Producing output. … I need to break this loop.」，既没翻译也没调工具，整轮白烧。
+
+一致性本该是术语表的硬约束。一旦交给模型的"记忆"来维持，出错概率就随文本长度上升，和模型多大没有关系。**一句话：一致性交给程序，注意力留给翻译本身。**
+
+> 技术原因：Cherry Studio 把一轮工具循环的全部往返存在**一条** assistant 消息里（实测单条 741 KB）。按消息裁剪的设置只能在轮与轮之间生效，同一轮内历史只增不减——所以换轮这件事必须由服务端的 `pause_every` 来做。
+
 ## 开发
 
 ```bash
-python smoke_test.py   # 端到端：stdio 握手 + 主流程 + 46 条回归（R1–R46）
+python smoke_test.py   # 端到端：stdio 握手 + 主流程 + 55 条回归（R1–R55）
 ```
 
 文件：`server.py`（MCP server）、`smoke_test.py`、`pyproject.toml`、`LICENSE`、`readme.md`（英文）。

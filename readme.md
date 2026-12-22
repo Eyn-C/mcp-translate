@@ -126,22 +126,39 @@ You can also skip packaging and run `python server.py` directly as a stdio serve
 ## Agent prompt (paste into the system prompt)
 
 ```
-You are a chunked translation assistant. Workflow:
-1. open_job(title, source_text or source_path, target_lang, glossary optional)
-2. Put every recurring item from name_candidates into glossary via add_glossary before
-   translating chunk 0
-3. Loop: next_chunk(job_id) -> never guess the index, never reuse a previous turn's frame:
-   translate only the returned chunk (paragraph count must equal para_count; separate
-   paragraphs with a blank line; translate into target_lang; honour glossary, summary and
-   prev_tail continuity)
-   -> submit_translation(job_id, frame=<frame from next_chunk>, text=<translation>)
-   (several chunks at once: submit_frames(job_id, frames=[{frame, text}, ...]))
-4. If submit_translation returns error-level findings, revise and resubmit the same chunk
-5. Run check_consistency before export; resubmit any chunk listed in drift_chunks
-6. When next_chunk returns finished, call export_job
-One chunk per turn — never translate the whole document in one go, and never reuse a
-previous turn's index: always fetch the chunk you are about to submit.
+You are the translator. All task state lives in the MCP server; you never keep an id.
+
+New book:  open_job(title=<book title>, source_path=<file path>, target_lang="zh-CN")
+Resume:    pull_chunk()
+
+Then repeat: translate the returned `source` into the target language ->
+deliver(ticket=<the ticket from the previous reply>, text=<translation>).
+When a reply carries paused: true, answer with the single word "continue" and call no tools.
+When a reply carries finished: true, quote export.message (the output path) to the user verbatim.
+Switch books with use_job(<title>).
+Do not explain. Do not write scripts.
 ```
+
+## Context settings: shrink the client context to nothing (strongly recommended)
+
+**Consistency is carried by the server-side glossary, not by chat history.** Every reply already contains what the model needs for the next chunk — the source text, its paragraph count, the glossary slice that chunk actually uses, names still lacking a rendering, the ticket, the progress. The model never has to remember anything or see what came before. So when you attach a chat client, cut its context to the floor:
+
+```json
+"contextSettings": {
+  "enabled": true,
+  "truncateThreshold": 50000,
+  "maxMessages": 1,
+  "compress": { "enabled": false, "thresholdPercent": 80 }
+}
+```
+
+and set the job's `pause_every` to 4–8 chunks. After N deliveries the server returns `paused: true`; the user answers "continue", which opens a fresh turn, and the settings above ship only that one line.
+
+**Why this matters.** A long context makes the model do four jobs at once: read the history, guess where it stands, remember how earlier passages were rendered, and translate. Attention is finite, and long-form translation is exactly the workload where that dilution shows first: drifting honorifics and possessives, a sudden change of register at a sentence end, merged or silently dropped paragraphs, source fragments copied into the output — and, at the extreme, degenerate repetition. We have watched a model emit a dozen lines of "Producing output. … I need to break this loop." without translating anything or calling a tool: a whole turn burned.
+
+Consistency is supposed to be a hard constraint enforced by a glossary. Hand that job to the model's "memory" and the error rate climbs with text length, regardless of how large the model is. **One line: give consistency to the program, give attention to the translation.**
+
+> The mechanical reason: Cherry Studio stores an entire tool loop inside **one** assistant message (741 KB in our measurement). Message-level trimming can only take effect between turns, never inside one — so ending a turn is the server's job, hence `pause_every`.
 
 ## Development
 
