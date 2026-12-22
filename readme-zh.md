@@ -20,9 +20,10 @@
 | 工具 | 作用 |
 | --- | --- |
 | `open_job` | 开一个翻译 job：服务端按段落边界切块（默认 `chunk_chars=4000`），并返回**挖掘出的人名/地名候选**，便于在第 0 块之前就把术语表填好；同名**未完成** job 自动续用并合并新传入的术语表，已完成的不复用 |
-| `next_chunk` | 取当前待翻块（原文 + 段落数 + 目标语言 + 术语表 + 前文滚动摘要 + 上一块原文尾部/译文尾部/状态 + 上次未过的 findings） |
-| `submit_translation` | 提交某块译文；服务端跑确定性 QC 后入库、推进指针 |
-| `job_status` | 进度、缺失块、逐块 QC 状态、deferred 块、一致性摘要 |
+| `next_chunk` | 取当前待翻块（原文 + 段落数 + 目标语言 + `chunk_sha` 指纹 + 原文开头 + 术语表 + 前文滚动摘要 + 上一块原文尾部/译文尾部/状态 + 延后块列表 + 上次未过的 findings） |
+| `submit_translation` | 提交单帧译文。`chunk_index=-1` 表示“当前待翻块”；把 `next_chunk` 给的整个 `frame` 传回来，`job_id`、`seq`、`source_sha`、`prev_source_sha` 会在**写入前**全部校验（`wrong_job` / `wrong_slot` / `broken_chain`），译文不可能落到别的块槽位。服务端跑确定性 QC，并以 `text_sha` 校验和入库 |
+| `submit_frames` | 批量提交多帧（允许乱序），每帧单独 ACK/NACK，坏帧不影响好帧 |
+| `job_status` | 进度、缺失块、逐块 QC 状态、deferred 块、未验证块、一致性摘要 |
 | `list_jobs` | 列出所有 job（id/标题/进度），新会话不必记得 job_id |
 | `check_consistency` | 跨块审计每个术语：列出源文含该词、但译文用了别的译法的块（含"术语是后补的、前面块早于它"的情况） |
 | `export_job` | 导出成品（md/txt），并报告缺失块、QC 未过块与术语漂移 |
@@ -40,6 +41,27 @@
 4. **`check_consistency` 跨块审计**（`job_status` 给摘要，`export_job` 自动附带）—— 逐块 QC 只看得见当前块，中途补的术语管不到前面的块。这个检查会遍历每个含该术语的块，列出译法不一致的块，并用 `submitted_before_term_existed` 标出"提交时间早于术语加入时间"的那些。
 
 术语表以源文写法为键，所以别名（`Arron`、`Ron`）要各写一条、指向同一译法。
+
+## 帧协议
+
+`next_chunk` 每轮发一个“数据包”：帧头 + 负载。
+
+```json
+"frame": {
+  "job_id": "b66e6d4069", "seq": 12, "total": 51,
+  "source_sha": "554a4c8e1e3a", "prev_source_sha": "0f9c…",
+  "para_count": 6, "chars": 3812,
+  "target_lang": "zh-CN", "glossary_rev": 3
+}
+```
+
+- `source_sha` 把负载绑定到这一块：拿第 8 块的译文提交到第 7 块，会被 `wrong_slot` 拒绝，且**不写任何状态**。
+- `prev_source_sha` 让每帧指向前一帧。用过期状态拼出来的帧会被判 `broken_chain`，而不是让整本书默默错位一段。
+- `glossary_rev` 告诉你术语表在这个帧生成之后有没有变过。
+- 入库的负载带 `text_sha`；`job_status.integrity` 与 `export_job` 会重新哈希每条记录，报出手工改过或被截断的槽位，而不是盲信文件。
+- `job_status.holes` / `export_job.holes` 把未提交与延后的块压成区间（`7-9, 20-21`）。
+
+和真实的数据包流一样：帧头负责寻址、负载负责内容、逐帧 ACK/NACK、组装时校验。`submit_frames` 支持一次带多帧，适合批量推进整本书。
 
 ## 确定性 QC（submit_translation 时执行）
 
@@ -104,9 +126,11 @@ pip install -e .        # 或：uv sync / pip install "mcp>=1.2.0"
 你是分段翻译助手。工作流：
 1. open_job(title, source_text 或 source_path, target_lang, glossary 可选)
 2. 先把 name_candidates 里反复出现的名字用 add_glossary 补进术语表，再开始翻第 0 块
-3. 循环：next_chunk(job_id) → 只翻译返回的那一块（段落数必须等于 para_count，
-   段间用空行；译成返回的 target_lang；遵守 glossary、summary 与 prev_tail 的衔接）
-   → submit_translation(job_id, chunk_index, 译文)
+3. 循环：next_chunk(job_id) → 不要猜索引，也不要复用上一轮的帧：
+   只翻译返回的那一块（段落数必须等于 para_count，段间用空行；译成 target_lang；
+   遵守 glossary、summary 与 prev_tail 的衔接）
+   → submit_translation(job_id, frame=<next_chunk 给的 frame>, text=译文)
+   （想一次交多块：submit_frames(job_id, frames=[{frame, text}, ...])）
 4. submit_translation 返回 error 级 findings 时，按 findings 修改后重提交同一块
 5. 导出前跑一次 check_consistency，把 drift_chunks 里的块重提交
 6. next_chunk 返回 finished 后调用 export_job 出成品
@@ -116,7 +140,7 @@ pip install -e .        # 或：uv sync / pip install "mcp>=1.2.0"
 ## 开发
 
 ```bash
-python smoke_test.py   # 端到端：stdio 握手 + 主流程 + 25 条回归（R1–R25）
+python smoke_test.py   # 端到端：stdio 握手 + 主流程 + 31 条回归（R1–R31）
 ```
 
 文件：`server.py`（MCP server）、`smoke_test.py`、`pyproject.toml`、`LICENSE`、`readme.md`（英文）。

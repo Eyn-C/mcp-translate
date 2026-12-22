@@ -170,8 +170,8 @@ def main():
         assert res["ok"] is False and "not found" in res["error"], res
     print("PASS R1 unknown job_id -> ok:false")
 
-    # R2 / R3
-    r2 = raw("submit_translation", {"job_id": jid, "chunk_index": -1, "text": "x"})
+    # R2 / R3   (-1 now means "the pending chunk", so -2 is the negative probe)
+    r2 = raw("submit_translation", {"job_id": jid, "chunk_index": -2, "text": "x"})
     r3 = raw("submit_translation", {"job_id": jid, "chunk_index": 99, "text": "x"})
     assert r2["ok"] is False and r3["ok"] is False, (r2, r3)
     assert "not found" not in r2["error"] and "must be 0" in r2["error"], r2
@@ -382,6 +382,86 @@ def main():
     c25 = tool("next_chunk", {"job_id": r25["job_id"]})
     assert c25["glossary"].get("Mira") == "米拉", c25
     print("PASS R25 resume merges glossary:", r25["glossary_merged"])
+
+    # R26: a translation cannot land in the wrong chunk's slot
+    j26 = tool("open_job", {"title": "sha", "target_lang": "zh-CN",
+                            "source_text": "The bell rang twice.\n\nNobody answered it."})
+    c26 = tool("next_chunk", {"job_id": j26["job_id"]})
+    assert len(c26["chunk_sha"]) == 12 and c26["source_head"].startswith("The bell"), c26
+    wrong26 = raw("submit_translation", {"job_id": j26["job_id"], "chunk_index": 0,
+                                         "text": "钟响了两声。\n\n没人应门。",
+                                         "chunk_sha": "000000000000"})
+    assert wrong26["ok"] is False and wrong26["error"] == "wrong_chunk", wrong26
+    assert tool("job_status", {"job_id": j26["job_id"]})["done"] == 0, "rejected submit must not store"
+    good26 = tool("submit_translation", {"job_id": j26["job_id"], "chunk_index": 0,
+                                         "text": "钟响了两声。\n\n没人应门。",
+                                         "chunk_sha": c26["chunk_sha"]})
+    assert good26["verified"] is True and good26["status"] in ("ok", "warn"), good26
+    print("PASS R26 wrong chunk_sha rejected:", wrong26["error"])
+
+    # R27: chunk_index=-1 follows the queue; a submit without sha is stored unverified
+    j27 = tool("open_job", {"title": "pending", "target_lang": "zh-CN",
+                            "source_text": "A bell tinkled once when the door swung open, "
+                                           "and a grey head rose slowly from behind the counter."
+                                           "\n\nThe shop was empty of customers, but the shelves "
+                                           "were full of old paper and dust.",
+                            "chunk_chars": 100})
+    assert j27["chunks_total"] == 2, j27
+    s27 = tool("submit_translation", {"job_id": j27["job_id"],
+                                      "text": "门一推开，铃铛响了一声，一颗花白的头从柜台后慢慢探出来。"})
+    assert s27["chunk_index"] == 0 and s27["verified"] is False, s27
+    assert tool("job_status", {"job_id": j27["job_id"]})["unverified_chunks"] == [0], "unverified not tracked"
+    s27b = tool("submit_translation", {"job_id": j27["job_id"], "chunk_index": -1,
+                                       "text": "店里没有顾客，架子上却全是旧纸和灰尘。"})
+    assert s27b["chunk_index"] == 1 and s27b["finished"] is True, s27b
+    print("PASS R27 pending index + unverified tracking")
+
+    # R28: frame protocol — header carries seq/total/chain, submit takes the frame
+    j28 = tool("open_job", {"title": "frame", "target_lang": "zh-CN", "chunk_chars": 100,
+                            "source_text": "The door creaked open at midnight, and the cold "
+                                           "air came in with it.\n\nNobody stood on the step, "
+                                           "only a small parcel wrapped in brown paper."})
+    assert j28["chunks_total"] == 2, j28
+    c28 = tool("next_chunk", {"job_id": j28["job_id"]})
+    fr28 = c28["frame"]
+    assert fr28["seq"] == 0 and fr28["total"] == 2 and fr28["prev_source_sha"] == "", fr28
+    a28 = tool("submit_translation", {"job_id": j28["job_id"], "frame": fr28,
+                                      "text": "午夜时分，门吱呀一声开了，冷气随之涌入。"})
+    assert a28["ack"] is True and a28["verified"] is True, a28
+    c28b = tool("next_chunk", {"job_id": j28["job_id"]})
+    assert c28b["index"] == 1 and c28b["frame"]["prev_source_sha"] == fr28["source_sha"], c28b["frame"]
+    print("PASS R28 frame header + chain:", c28b["frame"]["prev_source_sha"])
+
+    # R29: a frame whose chain link is wrong is refused before any write
+    bad29 = raw("submit_translation", {"job_id": j28["job_id"],
+                                       "frame": {**c28b["frame"], "prev_source_sha": "ffffffffffff"},
+                                       "text": "台阶上没有人，只有一个小包裹，用牛皮纸包着。"})
+    assert bad29["ok"] is False and bad29["error"] == "broken_chain", bad29
+    assert tool("job_status", {"job_id": j28["job_id"]})["done"] == 1, "rejected frame must not store"
+    print("PASS R29 broken chain refused:", bad29["error"])
+
+    # R30: batch submit — good frame written, bad frame NACKed, neither blocks the other
+    good30 = {**c28b["frame"], }
+    good30["seq"] = 1
+    bad30 = {"seq": 0, "source_sha": "000000000000"}
+    batch30 = tool("submit_frames", {"job_id": j28["job_id"], "frames": [
+        {"frame": bad30, "text": "错的块。"},
+        {"frame": good30, "text": "台阶上没有人，只有一个小包裹，用牛皮纸包着。"},
+    ]})
+    assert [a["seq"] for a in batch30["accepted"]] == [1], batch30
+    assert batch30["rejected"][0]["error"] == "wrong_slot", batch30["rejected"]
+    st30 = tool("job_status", {"job_id": j28["job_id"]})
+    assert st30["finished"] is True and st30["integrity"]["ok"] is True, st30
+    print("PASS R30 batch ACK/NACK:", batch30["accepted"], batch30["rejected"][0]["error"])
+
+    # R31: integrity re-reads stored frames — a tampered payload is detected
+    jf = Path(TMP) / "state" / "jobs" / f"{j28['job_id']}.json"
+    data = json.loads(jf.read_text(encoding="utf-8"))
+    data["translations"]["0"]["text"] = "被手工改过的译文。"
+    jf.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    st31 = tool("job_status", {"job_id": j28["job_id"]})
+    assert st31["integrity"]["ok"] is False and st31["integrity"]["payload_checksum_mismatch"] == [0], st31
+    print("PASS R31 payload checksum mismatch detected:", st31["integrity"]["payload_checksum_mismatch"])
 
     proc.terminate()
     print("SMOKE PASS")

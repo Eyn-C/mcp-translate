@@ -11,9 +11,10 @@ Tools:
   open_job            start (or resume) a translation job; chunks source server-side
                       and returns mined name candidates for the glossary
   next_chunk          fetch the pending chunk with context: previous chunk tail,
-                      previous translation tail, rolling summary, glossary
-  submit_translation  submit a chunk's translation; server runs QC checks
-  job_status          progress, per-chunk status, consistency summary
+                      previous translation tail, rolling summary, glossary, frame
+  submit_translation  submit one chunk's translation frame; header validated, QC run
+  submit_frames       submit several frames at once; per-frame ACK/NACK
+  job_status          progress, per-chunk status, integrity and consistency summaries
   list_jobs           list known jobs (resume without remembering the title)
   check_consistency   audit glossary rendering across all submitted chunks
   export_job          export finished translation (md/txt)
@@ -24,6 +25,7 @@ State: one JSON file per job under MCP_TRANSLATE_HOME
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -81,6 +83,13 @@ def _job(job_id: str) -> tuple[dict | None, dict | None]:
                     "resumes an unfinished job with the same title",
         }
     return job, None
+
+
+def _sha(text: str) -> str:
+    """Short content fingerprint of a chunk's source. Handed out by next_chunk
+    and required back by submit_translation, so a translation cannot silently
+    land in another chunk's slot."""
+    return hashlib.sha1(text.encode("utf-8")).hexdigest()[:12]
 
 
 def _write(job: dict) -> None:
@@ -502,6 +511,67 @@ def _consistency(job: dict, limit: int = 20) -> dict:
             "clean": not drift}
 
 
+def _frame(job: dict, idx: int) -> dict:
+    """Packet header for one chunk. `prev_source_sha` chains each frame to the
+    chunk before it, so a misplaced frame is detectable without trusting the
+    caller's memory of the index."""
+    src = job["chunks"][idx]["source"]
+    return {"job_id": job["id"], "seq": idx, "total": len(job["chunks"]),
+            "source_sha": _sha(src),
+            "prev_source_sha": _sha(job["chunks"][idx - 1]["source"]) if idx else "",
+            "para_count": job["chunks"][idx]["para_count"],
+            "chars": job["chunks"][idx]["chars"],
+            "target_lang": job["target_lang"],
+            "glossary_rev": job.get("glossary_rev", 0)}
+
+
+def _check_frame(job: dict, frame: dict) -> tuple[int | None, dict | None]:
+    """Validate a header before any state changes. Returns (seq, None) or
+    (None, error payload)."""
+    if not isinstance(frame, dict):
+        return None, {"ok": False, "error": "frame must be an object with seq/source_sha"}
+    total = len(job["chunks"])
+    seq = frame.get("seq")
+    if not isinstance(seq, int) or isinstance(seq, bool) or not 0 <= seq < total:
+        return None, {"ok": False, "error": f"frame.seq must be 0..{total - 1}, got {seq!r}"}
+    if frame.get("job_id") and frame["job_id"] != job["id"]:
+        return None, {"ok": False, "error": "wrong_job",
+                      "detail": f"frame belongs to job {frame['job_id']}, not {job['id']}"}
+    src = job["chunks"][seq]["source"]
+    if frame.get("source_sha") and frame["source_sha"] != _sha(src):
+        return None, {"ok": False, "error": "wrong_slot",
+                      "detail": f"frame.source_sha does not match chunk {seq}",
+                      "expected_source_sha": _sha(src),
+                      "expected_source_head": src[:80],
+                      "hint": "call next_chunk again and translate the chunk it returns"}
+    prev = frame.get("prev_source_sha", "")
+    if prev:
+        expected_prev = _sha(job["chunks"][seq - 1]["source"]) if seq else ""
+        if prev != expected_prev:
+            return None, {"ok": False, "error": "broken_chain",
+                          "detail": f"frame.prev_source_sha does not chain to chunk {seq - 1}",
+                          "expected_prev_source_sha": expected_prev,
+                          "hint": "the frame was built from stale state; fetch the chunk again"}
+    return seq, None
+
+
+def _integrity(job: dict) -> dict:
+    """Re-read every stored frame: payload checksum must still match, and each
+    frame's prev_source_sha must chain to the real previous chunk."""
+    bad_text, bad_chain = [], []
+    for i in _submitted(job):
+        rec = job["translations"][str(i)]
+        if rec.get("text_sha") and _sha(rec["text"]) != rec["text_sha"]:
+            bad_text.append(i)
+        fr = rec.get("frame") or {}
+        if fr.get("prev_source_sha"):
+            expected = _sha(job["chunks"][i - 1]["source"]) if i else ""
+            if fr["prev_source_sha"] != expected:
+                bad_chain.append(i)
+    return {"ok": not bad_text and not bad_chain,
+            "payload_checksum_mismatch": bad_text, "chain_broken": bad_chain}
+
+
 # ---------------------------------------------------------------- tools
 
 @mcp.tool()
@@ -533,6 +603,7 @@ def open_job(title: str, source_text: str = "", source_path: str = "",
                     data.setdefault("glossary", {}).update({k: incoming[k] for k in merged})
                     data.setdefault("glossary_added", {}).update(
                         {k: time.strftime("%Y-%m-%dT%H:%M:%S") for k in merged})
+                    data["glossary_rev"] = int(data.get("glossary_rev", 0)) + 1
                     _write(data)
             return {"ok": True, "job_id": data["id"], "resumed": True,
                     "chunks_total": len(data["chunks"]),
@@ -564,6 +635,7 @@ def open_job(title: str, source_text: str = "", source_path: str = "",
         "style_guide": style_guide,
         "glossary": glossary or {},
         "glossary_added": {k: now for k in (glossary or {})},
+        "glossary_rev": 0,
         "chunk_chars": chunk_chars,
         "created": now,
         "done": False,
@@ -611,9 +683,13 @@ def next_chunk(job_id: str) -> dict:
             "chunks_total": len(job["chunks"]),
             "source": chunk["source"], "para_count": chunk["para_count"],
             "chars": chunk["chars"], "target_lang": job["target_lang"],
+            "frame": _frame(job, idx),
+            "chunk_sha": _sha(chunk["source"]),
+            "source_head": chunk["source"][:80],
             "glossary": job["glossary"],
             "summary": _rolling_summary(job, idx),
             "style_guide": job["style_guide"],
+            "deferred": _deferred(job),
             "prev_tail": prev_tail,
             "prev_translation_tail": prev_translation_tail,
             "prev_status": prev_status,
@@ -621,15 +697,35 @@ def next_chunk(job_id: str) -> dict:
 
 
 @mcp.tool()
-def submit_translation(job_id: str, chunk_index: int, text: str) -> dict:
-    """Submit a chunk translation. Server runs deterministic QC: paragraph
-    alignment, untranslated residue, glossary misses, length ratio. Findings
-    are advisory for warns; error-level findings keep the chunk at the head of
-    the queue until resubmitted."""
+def submit_translation(job_id: str, chunk_index: int = -1, text: str = "",
+                       chunk_sha: str = "", frame: dict | None = None) -> dict:
+    """Submit one translation frame. `chunk_index=-1` means "the pending chunk".
+    Prefer passing the whole `frame` from next_chunk: job_id, seq, source_sha and
+    prev_source_sha are validated before anything is written, so a translation
+    cannot land in the wrong slot (wrong_slot / broken_chain / wrong_job).
+    Server runs deterministic QC: paragraph alignment, untranslated residue,
+    glossary misses, length ratio. Error-level findings keep the chunk at the
+    head of the queue. The stored payload is checksummed (text_sha)."""
     job, err = _job(job_id)
     if err:
         return err
     total = len(job["chunks"])
+    if frame:
+        seq, ferr = _check_frame(job, frame)
+        if ferr:
+            return ferr
+        if chunk_index not in (-1, seq):
+            return {"ok": False, "error": "frame_index_mismatch",
+                    "detail": f"frame.seq={seq} but chunk_index={chunk_index}",
+                    "hint": "omit chunk_index when passing a frame"}
+        chunk_index = seq
+        chunk_sha = chunk_sha or str(frame.get("source_sha") or "")
+    if chunk_index == -1:
+        pending = _cursor(job)
+        if pending is None:
+            return {"ok": False, "error": "no pending chunk", "finished": True,
+                    "hint": "every chunk is submitted; call job_status or export_job"}
+        chunk_index = pending
     if not isinstance(chunk_index, int) or isinstance(chunk_index, bool) \
             or chunk_index < 0 or chunk_index >= total:
         return {"ok": False, "error": f"chunk_index must be 0..{total - 1}, got {chunk_index}",
@@ -637,6 +733,15 @@ def submit_translation(job_id: str, chunk_index: int, text: str) -> dict:
     if not text or not text.strip():
         return {"ok": False, "error": "text is empty",
                 "hint": "submit the translation of the requested chunk, not an empty string"}
+
+    expected_sha = _sha(job["chunks"][chunk_index]["source"])
+    if chunk_sha and chunk_sha.strip() != expected_sha:
+        return {"ok": False, "error": "wrong_chunk",
+                "detail": f"chunk_sha {chunk_sha} does not belong to chunk {chunk_index}",
+                "expected_chunk_sha": expected_sha,
+                "expected_source_head": job["chunks"][chunk_index]["source"][:80],
+                "hint": "this text was translated from another chunk; call next_chunk "
+                        "again and translate the chunk it returns"}
 
     paras_src = _paragraphs(job["chunks"][chunk_index]["source"])
     findings = _qc(paras_src, text, job["glossary"], job["target_lang"])
@@ -646,16 +751,71 @@ def submit_translation(job_id: str, chunk_index: int, text: str) -> dict:
     attempts = int(prev.get("attempts", 0)) + 1
     job["translations"][str(chunk_index)] = {
         "text": text, "status": level, "findings": findings, "attempts": attempts,
+        "verified": bool(chunk_sha.strip()), "chunk_sha": expected_sha,
+        "text_sha": _sha(text),
+        "frame": frame or _frame(job, chunk_index),
         "at": time.strftime("%Y-%m-%dT%H:%M:%S"),
     }
     _write(job)
     nxt = _cursor(job)
-    out = {"ok": True, "status": level, "findings": findings, "attempts": attempts,
+    out = {"ok": True, "ack": True, "status": level, "findings": findings,
+           "attempts": attempts, "verified": bool(chunk_sha.strip()),
+           "chunk_index": chunk_index, "chunk_sha": expected_sha,
            "next_index": nxt, "finished": nxt is None}
+    if nxt is not None:
+        out["next_frame"] = _frame(job, nxt)
     if level == "error" and attempts >= MAX_ATTEMPTS:
         out["note"] = (f"chunk {chunk_index} failed {attempts} times and is deferred; "
                        f"the queue moves on. Resubmit this index any time to retry.")
     return out
+
+
+@mcp.tool()
+def submit_frames(job_id: str, frames: list) -> dict:
+    """Submit several translation frames in one call; out-of-order is fine.
+    Each frame is {seq, text, source_sha, prev_source_sha} (the `frame` object
+    from next_chunk plus the text). Every frame gets its own ACK/NACK, so one bad
+    frame never blocks the good ones — good ones are written, bad ones report why."""
+    job, err = _job(job_id)
+    if err:
+        return err
+    if not isinstance(frames, list) or not frames:
+        return {"ok": False, "error": "frames must be a non-empty list"}
+    accepted: list[dict] = []
+    rejected: list[dict] = []
+    for item in frames:
+        if not isinstance(item, dict):
+            rejected.append({"seq": None, "error": "frame must be an object"})
+            continue
+        header = item.get("frame") if isinstance(item.get("frame"), dict) else item
+        seq, ferr = _check_frame(job, header)
+        if ferr:
+            rejected.append({"seq": header.get("seq"), "error": ferr.get("error"),
+                             "detail": ferr.get("detail")})
+            continue
+        text = item.get("text", "")
+        if not text or not str(text).strip():
+            rejected.append({"seq": seq, "error": "text is empty"})
+            continue
+        findings = _qc(_paragraphs(job["chunks"][seq]["source"]), str(text),
+                       job["glossary"], job["target_lang"])
+        level = "error" if any(f["level"] == "error" for f in findings) else (
+            "warn" if findings else "ok")
+        prev = job["translations"].get(str(seq)) or {}
+        job["translations"][str(seq)] = {
+            "text": str(text), "status": level, "findings": findings,
+            "attempts": int(prev.get("attempts", 0)) + 1,
+            "verified": True, "chunk_sha": _sha(job["chunks"][seq]["source"]),
+            "text_sha": _sha(str(text)), "frame": header,
+            "at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+        }
+        accepted.append({"seq": seq, "status": level})
+    if accepted:
+        _write(job)
+    cursor = _cursor(job)
+    return {"ok": True, "accepted": accepted, "rejected": rejected,
+            "done": len(_submitted(job)), "total": len(job["chunks"]),
+            "next_index": cursor, "finished": cursor is None}
 
 
 @mcp.tool()
@@ -670,11 +830,17 @@ def job_status(job_id: str) -> dict:
     flagged = [i for i in submitted if job["translations"][str(i)].get("status") != "ok"]
     cursor = _cursor(job)
     cons = _consistency(job)
+    integ = _integrity(job)
+    unverified = [i for i in submitted if job["translations"][str(i)].get("verified") is False]
+    missing = [i for i in range(total) if str(i) not in job["translations"]]
     return {"ok": True, "title": job["title"], "done": len(submitted), "total": total,
-            "missing": [i for i in range(total) if str(i) not in job["translations"]],
+            "missing": missing,
+            "holes": _compact(missing + _deferred(job)),
             "qc_flagged": flagged, "deferred": _deferred(job),
+            "unverified_chunks": unverified,
+            "integrity": integ,
             "next_index": cursor, "finished": cursor is None,
-            "clean": cursor is None and not flagged,
+            "clean": cursor is None and not flagged and integ["ok"],
             "consistency": {"clean": cons["clean"], "drift_terms": cons["drift_terms"],
                             "drift_chunks": cons["drift_chunks"],
                             "pending_chunks": cons["pending_chunks"]}}
@@ -756,18 +922,26 @@ def export_job(job_id: str, out_path: str = "", fmt: str = "md") -> dict:
              for i in range(total) if str(i) in job["translations"]]
     body = "\n\n".join(parts)
     cons = _consistency(job)
+    integ = _integrity(job)
+    unverified = [i for i in _submitted(job)
+                  if job["translations"][str(i)].get("verified") is False]
+    holes = _compact(missing + _deferred(job))
     if fmt == "md":
         body = f"# {job['title']}\n\n> exported {time.strftime('%Y-%m-%d %H:%M:%S')}; " \
                f"{len(parts)}/{total} chunks" + \
-               (f"; missing {_compact(missing)}" if missing else "") + \
+               (f"; holes {holes}" if holes else "") + \
                (f"; qc flagged {_compact(flagged)}" if flagged else "") + \
+               (f"; unverified {_compact(unverified)}" if unverified else "") + \
+               (f"; payload/chain errors {_compact(integ['payload_checksum_mismatch'] + integ['chain_broken'])}"
+                if not integ["ok"] else "") + \
                (f"; glossary drift in chunks {_compact(cons['drift_chunks'])}" if not cons["clean"] else "") + \
                "\n\n" + body
     out = Path(out_path) if out_path else EXPORTS_DIR / f"{job['id']}-export.{fmt}"
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(body, encoding="utf-8")
     return {"ok": True, "path": str(out), "exported": len(parts),
-            "missing": missing, "flagged": flagged, "consistency": cons}
+            "missing": missing, "flagged": flagged, "unverified": unverified,
+            "holes": holes, "integrity": integ, "consistency": cons}
 
 
 @mcp.tool()
@@ -782,8 +956,10 @@ def add_glossary(job_id: str, pairs: dict) -> dict:
     job["glossary"].update(clean)
     job.setdefault("glossary_added", {}).update(
         {k: time.strftime("%Y-%m-%dT%H:%M:%S") for k in clean})
+    job["glossary_rev"] = int(job.get("glossary_rev", 0)) + 1
     _write(job)
-    return {"ok": True, "glossary_size": len(job["glossary"]), "added": sorted(clean)}
+    return {"ok": True, "glossary_size": len(job["glossary"]), "added": sorted(clean),
+            "glossary_rev": job["glossary_rev"]}
 
 
 def main() -> None:

@@ -20,9 +20,10 @@ Long-session translation degrades: history dilutes the context, the model imitat
 | Tool | Purpose |
 | --- | --- |
 | `open_job` | Start a job: chunks the source at paragraph boundaries (default `chunk_chars=4000`) and returns **mined name candidates** (recurring proper nouns) so the glossary can be filled before chunk 0. Re-opening an **unfinished** job with the same title resumes it and merges any new glossary; a finished job is never reused |
-| `next_chunk` | Fetch the current pending chunk (source + paragraph count + target language + glossary + rolling summary + previous chunk's source tail / translation tail / status + findings from the last failed attempt) |
-| `submit_translation` | Submit a chunk translation; the server runs deterministic QC, stores it and advances the pointer |
-| `job_status` | Progress, missing chunks, per-chunk QC status, deferred chunks, consistency summary |
+| `next_chunk` | Fetch the current pending chunk (source + paragraph count + target language + `chunk_sha` + `source_head` + glossary + rolling summary + previous chunk's source tail / translation tail / status + deferred list + findings from the last failed attempt) |
+| `submit_translation` | Submit one translation frame. `chunk_index=-1` means "the pending chunk". Pass the whole `frame` from `next_chunk`: `job_id`, `seq`, `source_sha` and `prev_source_sha` are validated **before anything is written** (`wrong_job` / `wrong_slot` / `broken_chain`), so a translation cannot land in another chunk's slot. Server runs deterministic QC and stores the payload with a `text_sha` checksum |
+| `submit_frames` | Batch-submit several frames (out-of-order allowed); every frame gets its own ACK/NACK, so one bad frame never blocks the good ones |
+| `job_status` | Progress, missing chunks, per-chunk QC status, deferred chunks, `unverified_chunks`, consistency summary |
 | `list_jobs` | List all jobs (id/title/progress) so a new session need not remember job ids |
 | `check_consistency` | Audit every glossary term across all submitted chunks and report chunks whose rendering drifted (including chunks translated before the term was added) |
 | `export_job` | Export the result (md/txt), reporting missing chunks, QC-flagged chunks and glossary drift |
@@ -38,8 +39,30 @@ Four mechanisms, all server-side:
 2. **Boundary continuity in `next_chunk`** — `prev_tail` (last 200 chars of the previous chunk's source), `prev_translation_tail` (last 200 chars of its translation) and `prev_status`. Pronouns and elided subjects at a chunk start keep their antecedent.
 3. **Per-chunk QC on `submit_translation`** — `glossary_miss` turns a missing or different rendering into an error-level finding that keeps the chunk at the head of the queue.
 4. **Cross-chunk audit `check_consistency`** (also summarised by `job_status`, applied by `export_job`) — per-chunk QC can only see the chunk it is given, so a term added mid-job never re-checks the earlier chunks. This pass walks every chunk containing the term and lists the submitted translations that use another rendering, plus `submitted_before_term_existed` for the ones that predate the term.
+5. **Chunk fingerprints** — every chunk has a `chunk_sha`; `submit_translation` refuses a text whose fingerprint does not match the slot it is going into. This is the guard against the most common long-job failure: the model loses track of the index and submits chunk 8's translation into chunk 7. Paragraph QC alone cannot catch that when the paragraph counts happen to be equal.
 
 Glossary entries are keyed on the source string, so add every alias you care about (`Arron`, `Ron`) as separate entries pointing at the same rendering.
+
+## Frame protocol
+
+`next_chunk` hands out one packet per turn — header plus payload:
+
+```json
+"frame": {
+  "job_id": "b66e6d4069", "seq": 12, "total": 51,
+  "source_sha": "554a4c8e1e3a", "prev_source_sha": "0f9c…",
+  "para_count": 6, "chars": 3812,
+  "target_lang": "zh-CN", "glossary_rev": 3
+}
+```
+
+- `source_sha` binds the payload to this exact chunk: submitting text fetched for chunk 8 under chunk 7 is refused as `wrong_slot`, before any write.
+- `prev_source_sha` chains each frame to the chunk before it. A frame built from stale state is refused as `broken_chain` rather than quietly shifting the whole book by one paragraph.
+- `glossary_rev` tells you whether the glossary changed since the frame was built.
+- The stored payload carries `text_sha`, so `job_status.integrity` and `export_job` re-hash every record and report edited or truncated slots instead of trusting the file.
+- `job_status.holes` / `export_job.holes` compress unsent and deferred chunks into ranges (`7-9, 20-21`).
+
+Same protocol as a packet stream: header for addressing, payload for content, per-frame ACK/NACK, checksum at assembly. `submit_frames` lets a caller pipeline several frames in one call — the natural way to batch through a long book.
 
 ## Deterministic QC (runs on submit_translation)
 
@@ -105,20 +128,23 @@ You are a chunked translation assistant. Workflow:
 1. open_job(title, source_text or source_path, target_lang, glossary optional)
 2. Put every recurring item from name_candidates into glossary via add_glossary before
    translating chunk 0
-3. Loop: next_chunk(job_id) -> translate only the returned chunk (paragraph count must
-   equal para_count; separate paragraphs with a blank line; translate into the returned
-   target_lang; honour glossary, summary and prev_tail continuity)
-   -> submit_translation(job_id, chunk_index, translation)
+3. Loop: next_chunk(job_id) -> never guess the index, never reuse a previous turn's frame:
+   translate only the returned chunk (paragraph count must equal para_count; separate
+   paragraphs with a blank line; translate into target_lang; honour glossary, summary and
+   prev_tail continuity)
+   -> submit_translation(job_id, frame=<frame from next_chunk>, text=<translation>)
+   (several chunks at once: submit_frames(job_id, frames=[{frame, text}, ...]))
 4. If submit_translation returns error-level findings, revise and resubmit the same chunk
 5. Run check_consistency before export; resubmit any chunk listed in drift_chunks
 6. When next_chunk returns finished, call export_job
-One chunk per turn — never translate the whole document in one go.
+One chunk per turn — never translate the whole document in one go, and never reuse a
+previous turn's index: always fetch the chunk you are about to submit.
 ```
 
 ## Development
 
 ```bash
-python smoke_test.py   # end to end: stdio handshake + main flow + 25 regressions (R1-R25)
+python smoke_test.py   # end to end: stdio handshake + main flow + 31 regressions (R1-R31)
 ```
 
 Files: `server.py` (the MCP server), `smoke_test.py`, `pyproject.toml`, `LICENSE`, `readme-zh.md` (Chinese).
