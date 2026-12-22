@@ -988,6 +988,18 @@ def _contains_term(haystack: str, term: str) -> bool:
     return t in hay
 
 
+def _mentions(text: str, term: str) -> bool:
+    """Does this text really use `term`? For a capitalized latin term, casing is
+    part of the name: "the water still held winters chill" is the season, not
+    Winters the man, and demanding 温特斯 there refuses a correct sentence."""
+    if not term:
+        return False
+    if term[:1].isupper() and re.search(r"[A-Za-z]", term):
+        return re.search(r"(?<![A-Za-z0-9])" + re.escape(term) + r"(?![A-Za-z0-9])",
+                         text or "") is not None
+    return _contains_term(text, term)
+
+
 def _length_bounds(src_script: str, tgt_script: str) -> tuple[float, float]:
     """Non-space char ratio window for a script pair. CJK packs far more
     meaning per character than latin, so the window flips with the direction
@@ -1051,7 +1063,7 @@ def _qc(src_paras: list[str], trans: str, glossary: dict, target_lang: str,
             })
     renderings = {str(v) for v in glossary.values()}
     for term, tgt in glossary.items():
-        if not _contains_term(src_joined, term):
+        if not _mentions(src_joined, term):
             continue
         if _nested_only(src_joined, term, glossary):
             continue
@@ -1062,7 +1074,7 @@ def _qc(src_paras: list[str], trans: str, glossary: dict, target_lang: str,
         # it; a hint that said "patch_chunk" sent a model off writing scripts to
         # do a thing the server would always refuse. Each caller says how to act:
         # a refused chunk is re-delivered whole, an accepted one is patched.
-        where = [i for i, p in enumerate(src_paras) if _contains_term(p, term)]
+        where = [i for i, p in enumerate(src_paras) if _mentions(p, term)]
         inside = _covering(trans, str(tgt), renderings)
         findings.append({
             # a rendering the server guessed once is a hint, not a contract: it
@@ -1125,6 +1137,32 @@ def _stray_latin(text: str) -> list[str]:
 # ---------------------------------------------------------------- job helpers
 
 MAX_ATTEMPTS = 3  # an error-level chunk blocks the queue for this many tries
+
+
+def _spent(job: dict, seq) -> bool:
+    """Is this chunk's next delivery its last? Two refusals earn a third try, and
+    the third is stored whatever QC still thinks. A dictionary entry and a place
+    name can share a spelling, and a checker that cannot tell "Avery the town"
+    from "Avery the girl" should not cost the book a chapter."""
+    return _tries(job, seq) + 1 >= MAX_ATTEMPTS
+
+
+def _far_too_short(chunk: dict, text: str) -> bool:
+    """A placeholder is not a translation. Storing a stub in a slot that wanted a
+    whole chunk deletes the span silently; a hole at least shows up in
+    job_status and in the export header, so this is the one refusal that keeps
+    refusing on the last try. Thresholds are deliberately loose — a real
+    translation into Chinese keeps roughly half the character count of the
+    English, and a one-sentence chunk is exempt."""
+    src = sum(1 for c in (chunk.get("source") or "") if not c.isspace())
+    got = sum(1 for c in (text or "") if not c.isspace())
+    return src >= 20 and got < max(8, src * 0.15)
+
+
+def _force(findings: list[dict]) -> list[dict]:
+    """The stored text keeps its findings, marked: accepted, but not clean."""
+    return [({**f, "level": "warn", "forced": True} if f.get("level") == "error" else f)
+            for f in findings]
 
 
 def _is_possessive(term: str) -> bool:
@@ -1919,6 +1957,12 @@ def submit_translation(job_id: str, chunk_index: int = -1, text: str = "",
         job, chunk_index, paras_src, text, _soft_terms(job))
     level = "error" if any(f["level"] == "error" for f in findings) else (
         "warn" if findings else "ok")
+    forced = False
+    if level == "error" and _spent(job, chunk_index) and \
+            not _far_too_short(job["chunks"][chunk_index], text):
+        forced = True
+        findings = _force(findings)
+        level = "warn"
     if level == "error":
         attempts = _reject(job, chunk_index, text, findings, None)
         _write(job)
@@ -1940,6 +1984,8 @@ def submit_translation(job_id: str, chunk_index: int = -1, text: str = "",
     attempts = _accept(job, chunk_index, text, level, findings,
                        frame or _frame(job, chunk_index),
                        repaired=repaired, verified=bool(chunk_sha.strip()))
+    if forced:
+        job["translations"][str(chunk_index)]["forced"] = True
     picked = _learn_names(job, chunk_index, text)
     _write(job)
     nxt = _cursor(job)
@@ -1947,6 +1993,8 @@ def submit_translation(job_id: str, chunk_index: int = -1, text: str = "",
            "attempts": attempts, "verified": bool(chunk_sha.strip()),
            "chunk_index": chunk_index, "chunk_sha": expected_sha,
            "next_index": nxt, "finished": nxt is None}
+    if forced:
+        out["forced"] = True
     if repaired:
         out["repaired"] = repaired
     if picked["learned"] or picked["confirmed"]:
@@ -2133,6 +2181,8 @@ def job_status(job_id: str) -> dict:
     return {"ok": True, "title": job["title"], "done": len(submitted), "total": total,
             "missing": missing,
             "holes": _compact(sorted(set(missing) | set(_deferred(job)))),
+            "forced": _compact([i for i in submitted
+                                if job["translations"][str(i)].get("forced")]),
             "qc_flagged": flagged, "deferred": _deferred(job),
             "unverified_chunks": unverified,
             "retried_chunks": retried,
@@ -2256,10 +2306,13 @@ def _export(job: dict, out_path: str = "", fmt: str = "md") -> dict:
     repaired_total = sum(len(job["translations"][str(i)].get("repaired") or [])
                          for i in _submitted(job))
     holes = _compact(sorted(set(missing) | set(_deferred(job))))
+    forced = [i for i in _submitted(job)
+              if job["translations"][str(i)].get("forced")]
     if fmt == "md":
         body = f"# {job['title']}\n\n> exported {time.strftime('%Y-%m-%d %H:%M:%S')}; " \
                f"{len(parts)}/{total} chunks" + \
                (f"; holes {holes}" if holes else "") + \
+               (f"; stored on the third try despite qc {_compact(forced)}" if forced else "") + \
                (f"; qc flagged {_compact(flagged)}" if flagged else "") + \
                (f"; refused text withheld in {_compact(blocked)}" if blocked else "") + \
                (f"; unverified {_compact(unverified)}" if unverified else "") + \
@@ -2277,8 +2330,8 @@ def _export(job: dict, out_path: str = "", fmt: str = "md") -> dict:
     receipt = {"ok": True, "path": str(out), "exported": len(parts),
                "message": f"成品已导出（{fmt}，{len(parts)}/{total} 块）：\n{out}",
                "missing": missing, "flagged": flagged, "unverified": unverified,
-               "blocked": blocked, "holes": holes, "integrity": integ,
-               "consistency": cons}
+               "blocked": blocked, "holes": holes, "forced": forced,
+               "integrity": integ, "consistency": cons}
     if fmt == "md":                      # teach the series once, not twice
         promo = _promote_learned(job)
         if promo["promoted"]:
@@ -2751,6 +2804,11 @@ def deliver(job_id: str = "", ticket: str = "", text: str = "") -> dict:
         findings = list(findings) + [span]
     level = "error" if any(f["level"] == "error" for f in findings) else (
         "warn" if findings else "ok")
+    forced = False
+    if level == "error" and _spent(job, seq) and not _far_too_short(chunk, norm):
+        forced = True
+        findings = _force(findings)
+        level = "warn"
     pull = (job.get("pulls") or {}).get(str(seq)) or {}
     secs = round(time.time() - pull["ts"], 1) if pull.get("ts") else None
     job["since_pause"] = int(job.get("since_pause", 0)) + 1
@@ -2778,11 +2836,17 @@ def deliver(job_id: str = "", ticket: str = "", text: str = "") -> dict:
 
     attempts = _accept(job, seq, norm, level, findings, _frame(job, seq),
                        repaired=repaired, verified=True, secs=secs)
+    if forced:
+        job["translations"][str(seq)]["forced"] = True
     picked = _learn_names(job, seq, norm)
     _write(job)
     nxt = _cursor(job)
     out = {"ok": True, "accepted": True, "status": level,
            "progress": f"{len(_submitted(job))}/{total}"}
+    if forced:
+        out["forced"] = True
+        out["message"] = ("第三次仍没过，按规则收下了：偏差留在 findings 里，"
+                          "导出头会统计。只改这一段用 patch_chunk，不必整块重来。")
     if findings:
         out["findings"] = findings
     if repaired:

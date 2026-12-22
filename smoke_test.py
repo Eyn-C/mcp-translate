@@ -1446,6 +1446,79 @@ def main():
     assert "never used bare" in head90, head90
     print("PASS R89 the export header counts a term that never appears bare")
 
+    # R90: a capitalized term is a name, so lowercase is a different word. "the
+    # water still held winters chill" is the season; demanding 温特斯 there
+    # refused a correct chunk three times and left a hole in the book.
+    j91 = tool("open_job", {"title": "season-not-surname",
+                            "source_text": "The water still held winters chill "
+                                           "and they soon retreated to their chairs.",
+                            "chunk_chars": 4000,
+                            "glossary": {"Winters": "温特斯"}})
+    p91 = tool("pull_chunk", {"job_id": j91["job_id"]})
+    d91 = tool("deliver", {"ticket": p91["ticket"],
+                           "text": "水还带着冬日的寒意，他们很快就退回到椅子上。"})
+    assert d91.get("accepted") is True, d91
+
+    # the other half of the same rule: the capitalised name still has to be there
+    j92 = tool("open_job", {"title": "surname-not-season",
+                            "source_text": "Winters waved from the porch and went in.",
+                            "chunk_chars": 4000,
+                            "glossary": {"Winters": "温特斯"}})
+    p92 = tool("pull_chunk", {"job_id": j92["job_id"]})
+    d92 = tool("deliver", {"ticket": p92["ticket"],
+                           "text": "有人在门廊上挥了挥手，然后进去了。"})
+    assert d92.get("accepted") is False, d92
+    assert any(f.get("term") == "Winters" for f in d92["findings"]), d92
+    print("PASS R90 a lowercase common word is not the name, the name still is")
+
+    # R91: two refusals, then the third delivery is stored. A dictionary entry
+    # and a place name can share a spelling, and a checker that cannot tell
+    # "Avery the town" from "Avery the girl" should not cost the book a chapter.
+    para91 = ("Winters walked down to the barn before dawn and fed the horses while "
+              "the fog was still thick on the fields. ")
+    src91 = "\n\n".join([para91.strip()] * 6)
+    j93 = tool("open_job", {"title": "third-time-passes", "source_text": src91,
+                            "chunk_chars": 4000,
+                            "glossary": {"Winters": "温特斯"}})
+    p93 = tool("pull_chunk", {"job_id": j93["job_id"]})
+    miss93 = "他在天亮前走到谷仓喂了马，那时田里的雾还很浓。"
+    text93 = "\n\n".join([miss93] * 6)
+    d93a = tool("deliver", {"ticket": p93["ticket"], "text": text93})
+    d93b = tool("deliver", {"ticket": p93["ticket"], "text": text93})
+    assert d93a.get("accepted") is False and d93b.get("accepted") is False, (d93a, d93b)
+    d93c = tool("deliver", {"ticket": p93["ticket"], "text": text93})
+    assert d93c.get("accepted") is True and d93c.get("forced") is True, d93c
+    assert d93c.get("status") == "warn", d93c
+    assert any(f.get("forced") and f.get("term") == "Winters"
+               for f in d93c.get("findings") or []), d93c
+
+    # ... and the export says so instead of pretending the book is clean
+    e93 = tool("export_job", {"job_id": j93["job_id"]})
+    head93 = Path(e93["path"]).read_text(encoding="utf-8")[:400]
+    assert "stored on the third try" in head93, head93
+    st93 = tool("job_status", {"job_id": j93["job_id"]})
+    assert st93.get("forced") == "0" and st93.get("holes") == "", st93
+    assert st93.get("consistency", {}).get("drift_chunks") == [0], st93
+
+    # R92: an apology is not a translation. Sixteen characters cannot stand in
+    # for a chunk, so that one keeps refusing — a visible hole beats invisible
+    # rubbish, and the export header counts it as a hole.
+    j94 = tool("open_job", {"title": "placeholder",
+                            "source_text": "\n\n".join(
+                                ["Carl drove the truck up the hill past the big oak "
+                                 "and stopped to check the load."] * 6),
+                            "chunk_chars": 4000,
+                            "glossary": {"Carl": "卡尔"}})
+    p94 = tool("pull_chunk", {"job_id": j94["job_id"]})
+    for _ in range(2):
+        tool("deliver", {"ticket": p94["ticket"], "text": "（重发）"})
+    d94 = tool("deliver", {"ticket": p94["ticket"], "text": "（重发）"})
+    assert d94.get("accepted") is False and d94.get("deferred") is True, d94
+    st94 = tool("job_status", {"job_id": j94["job_id"]})
+    assert st94.get("forced") == "" and st94.get("deferred") == [0], st94
+    assert st94.get("holes") == "0", st94
+    print("PASS R91 the third delivery is stored and flagged, a placeholder still is not")
+
     # R84: paths follow the platform, not the machine that happened to build it —
     # state under XDG / Application Support / LOCALAPPDATA, deliverables under the
     # documents folder each desktop actually uses (localized on Linux)
