@@ -2205,7 +2205,7 @@ def _export(job: dict, out_path: str = "", fmt: str = "md") -> dict:
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(body, encoding="utf-8")
     receipt = {"ok": True, "path": str(out), "exported": len(parts),
-               "message": f"成品已导出：{out}（{fmt}，{len(parts)}/{total} 块）",
+               "message": f"成品已导出（{fmt}，{len(parts)}/{total} 块）：\n{out}",
                "missing": missing, "flagged": flagged, "unverified": unverified,
                "blocked": blocked, "holes": holes, "integrity": integ,
                "consistency": cons}
@@ -2213,7 +2213,7 @@ def _export(job: dict, out_path: str = "", fmt: str = "md") -> dict:
         promo = _promote_learned(job)
         if promo["promoted"]:
             receipt["glossary_promoted"] = promo["promoted"]
-            receipt["message"] += f"；{len(promo['promoted'])} 个人名已写入系列字典"
+            receipt["message"] += f"\n{len(promo['promoted'])} 个人名已写入系列字典"
         if promo["skipped"]:
             receipt["glossary_skipped"] = promo["skipped"]
     return receipt
@@ -2273,7 +2273,7 @@ def _export_both(job: dict) -> dict:
     removed = _prune_superseded(job) if _cursor(job) is None else []
     if removed:
         md["cleaned"] = removed
-        md["message"] = md.get("message", "") + f"；已清理 {len(removed)} 个同源旧副本"
+        md["message"] = md.get("message", "") + f"\n已清理 {len(removed)} 个同源旧副本"
     return md
 
 

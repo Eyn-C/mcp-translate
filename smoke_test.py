@@ -1388,9 +1388,14 @@ def main():
     d86 = tool("deliver", {"ticket": p86["ticket"], "text": "灯还亮着。\n\n他把它吹灭了。"})
     ex86 = d86.get("export") or {}
     assert len(ex86.get("paths") or []) == 2, ex86
+    msg86 = ex86["message"]
     for one in ex86["paths"]:
-        assert one in ex86["message"], (one, ex86["message"])
+        assert one in msg86, (one, msg86)
         assert Path(one).exists(), one
+        # nothing may follow the path on its line: a client that linkifies text
+        # will swallow a trailing annotation into the URL and the link dies
+        tail86 = msg86.split(one, 1)[1]
+        assert tail86 == "" or tail86[0] == "\n", (one, msg86)
     print("PASS R86 export receipt carries both full paths")
 
     # R84: paths follow the platform, not the machine that happened to build it —
