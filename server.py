@@ -1281,6 +1281,41 @@ def _export(job: dict, out_path: str = "", fmt: str = "md") -> dict:
             "holes": holes, "integrity": integ, "consistency": cons}
 
 
+def _discard_dir() -> Path:
+    d = _jobs_dir() / "_discarded"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def _prune_superseded(job: dict) -> list[str]:
+    """Once this source is fully translated, the parked replicas of the same
+    source (mis-titled duplicates, pre-rechunk backups) have no future use.
+    Replicas are recognised by source fingerprint, never by file name, so a
+    discarded job belonging to another book is left alone."""
+    fp = _source_fp(job)
+    removed: list[str] = []
+    candidates = list(_discard_dir().glob("*.json")) + list(_jobs_dir().glob("*.bak-*"))
+    for p in candidates:
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(data, dict) or not data.get("chunks"):
+            continue
+        try:
+            same = _source_fp(data) == fp
+        except (KeyError, TypeError, AttributeError):
+            same = False
+        if not same:
+            continue
+        try:
+            p.unlink()
+            removed.append(p.name)
+        except OSError:
+            pass
+    return removed
+
+
 def _export_both(job: dict) -> dict:
     """A finished book is written twice: markdown with a QC header for review,
     plain text with nothing but the translation for reading or further editing."""
@@ -1294,6 +1329,10 @@ def _export_both(job: dict) -> dict:
         md["message"] = (f"成品已导出到 {Path(md['path']).parent}："
                          f"{Path(md['path']).name}（带 QC 头）与 "
                          f"{Path(txt['path']).name}（纯译文）")
+    removed = _prune_superseded(job) if _cursor(job) is None else []
+    if removed:
+        md["cleaned"] = removed
+        md["message"] = md.get("message", "") + f"；已清理 {len(removed)} 个同源旧副本"
     return md
 
 

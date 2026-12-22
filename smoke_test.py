@@ -814,6 +814,27 @@ def main():
     assert p52b["glossary"] == {"Arron": "亚伦", "Boris": "鲍里斯"}, p52b["glossary"]
     print("PASS R52 dictionary carried server-side:", sorted(p52b["glossary"]))
 
+    # R53: parked replicas of a book are cleared once that book is finished,
+    # while replicas of *other* sources stay put — matched by source, not name
+    jobs53 = Path(TMP) / "state" / "jobs"
+    disc53 = jobs53 / "_discarded"
+    disc53.mkdir(parents=True, exist_ok=True)
+    dupe53 = disc53 / "mis-titled-dupe.json"
+    dupe53.write_text((jobs53 / f"{j52['job_id']}.json").read_text(encoding="utf-8"),
+                      encoding="utf-8")
+    other53 = disc53 / "unrelated-book.json"
+    other53.write_text((jobs53 / f"{j37['job_id']}.json").read_text(encoding="utf-8"),
+                       encoding="utf-8")
+    d53 = tool("deliver", {"ticket": p52b["ticket"],
+                           "text": "亚伦走到门口时，看见鲍里斯等在那里。鲍里斯没说话；"
+                                   "亚伦点了一下头，鲍里斯便走在了前面。后来亚伦把这件事写下来，"
+                                   "鲍里斯在纸页上签了名。"})
+    assert d53["finished"] is True, d53
+    assert not dupe53.exists(), "same-source replica should be cleaned"
+    assert other53.exists(), "replica of another book must survive"
+    assert "mis-titled-dupe.json" in d53["export"].get("cleaned", []), d53["export"]
+    print("PASS R53 finished book clears its stale replicas:", d53["export"]["cleaned"])
+
     proc.terminate()
 
     print("SMOKE PASS")
