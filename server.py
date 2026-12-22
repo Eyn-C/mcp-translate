@@ -631,6 +631,7 @@ def open_job(title: str, source_text: str = "", source_path: str = "",
                         {k: time.strftime("%Y-%m-%dT%H:%M:%S") for k in merged})
                     data["glossary_rev"] = int(data.get("glossary_rev", 0)) + 1
                     _write(data)
+            _set_current(data)
             return {"ok": True, "job_id": data["id"], "resumed": True,
                     "chunks_total": len(data["chunks"]),
                     "next_index": _cursor(data),
@@ -674,6 +675,7 @@ def open_job(title: str, source_text: str = "", source_path: str = "",
     }
     job["name_candidates"] = _name_candidates(job["chunks"], job["glossary"])
     _write(job)
+    _set_current(job)
     return {"ok": True, "job_id": job["id"], "resumed": False,
             "chunks_total": len(chunks), "next_index": 0,
             "name_candidates": job["name_candidates"],
@@ -1067,6 +1069,32 @@ def _all_jobs() -> list[dict]:
     return [t[2] for t in out]
 
 
+def _current_path() -> Path:
+    return _jobs_dir().parent / "current.json"
+
+
+def _set_current(job: dict) -> None:
+    """Pin the job a conversation is working on. Lives on disk, not in a prompt,
+    so the prompt can stay generic across every future book."""
+    p = _current_path()
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(json.dumps({"id": job["id"], "title": job.get("title", ""),
+                             "at": time.strftime("%Y-%m-%dT%H:%M:%S")},
+                            ensure_ascii=False), encoding="utf-8")
+
+
+def _current_job() -> dict | None:
+    try:
+        p = _current_path()
+        if not p.exists():
+            return None
+        d = json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    job, _ = _job(str(d.get("id", "")))
+    return job
+
+
 def _resolve_job(key: str) -> tuple[dict | None, dict | None]:
     """Accept a job id or a job title. A title is the stable handle a prompt can
     carry: reopening the same book resumes the same job under the same title,
@@ -1092,7 +1120,8 @@ def _resolve_job(key: str) -> tuple[dict | None, dict | None]:
 
 
 def _unfinished_jobs() -> list[dict]:
-    """All jobs that still have work, newest first."""
+    """All jobs that still have work, most recently touched first: the book you
+    were just translating is the one a fresh session should pick up."""
     out = []
     for jf in _jobs_dir().glob("*.json"):
         try:
@@ -1102,9 +1131,9 @@ def _unfinished_jobs() -> list[dict]:
             continue
         if _cursor(data) is None:
             continue
-        out.append((_job_brief(data), data, mtime))
-    out.sort(key=lambda t: (str(t[1].get("created", "")), t[2]), reverse=True)
-    return [t[1] for t in out]
+        out.append((str(data.get("updated_at") or data.get("created", "")), mtime, data))
+    out.sort(key=lambda t: (t[0], t[1]), reverse=True)
+    return [t[2] for t in out]
 
 
 def _job_brief(job: dict) -> dict:
@@ -1231,20 +1260,25 @@ def pull_chunk(job_id: str = "") -> dict:
     unfinished it refuses to guess and lists them).
     After translating, call deliver(ticket=..., text=...)."""
     resumed = False
+    others = []
     if job_id.strip():
         job, err = _resolve_job(job_id)
     else:
-        cands = _unfinished_jobs()
-        if not cands:
+        job = _current_job()
+        if job is not None and _cursor(job) is None:
+            job = None                      # pinned job is finished
+        if job is None:
+            cands = _unfinished_jobs()      # most recently touched wins
+            job = cands[0] if cands else None
+            resumed = job is not None
+        if job is None:
             job, err = None, {"ok": False, "error": "no unfinished job",
-                              "hint": "call open_job first, or list_jobs"}
-        elif len(cands) > 1:
-            job, err = None, {"ok": False, "error": "ambiguous_job",
-                              "detail": "有多个未完成 job，不替你猜是哪一个",
-                              "candidates": [_job_brief(c) for c in cands],
-                              "hint": "用 pull_chunk(job_id=...) 指定其中一个"}
+                              "hint": "open_job(title, source_path=...) 建新任务，"
+                                      "或 list_jobs 看已有任务"}
         else:
-            job, err, resumed = cands[0], None, True
+            others = [_job_brief(j) for j in _unfinished_jobs()
+                      if j["id"] != job["id"]][:5]
+            err = None
     if err:
         return err
     job_id = job["id"]
@@ -1278,6 +1312,7 @@ def pull_chunk(job_id: str = "") -> dict:
                 % ((now - float(prev_pull["ts"])) / 60))
 
     out = {"ok": True, "ticket": _ticket(job, idx),
+           "job_id": job["id"], "title": job.get("title", ""),
            "source": chunk["source"], "para_count": chunk["para_count"],
            "prev_tail": _tail(job["chunks"][idx - 1]["source"]) if idx else "",
            "glossary": job["glossary"],
@@ -1287,11 +1322,35 @@ def pull_chunk(job_id: str = "") -> dict:
            "findings": rec.get("findings", []),
            "next": f"把 source 译成 {job['target_lang']}，然后 "
                    f"deliver(ticket={_ticket(job, idx)}, text=译文)"}
+    if others:
+        out["other_jobs"] = others
+        out["other_jobs_note"] = "还有别的未完成 job；要换任务用 use_job(标题或 id)"
     if resumed or done:
         out["resumed"] = True
-        out["note"] = f"接着上次继续：{done} 块已落盘" + (f"，缺口 {holes}" if holes else "")
+        out["note"] = (f"《{job.get('title','')}》接着上次继续：{done} 块已落盘"
+                       + (f"，缺口 {holes}" if holes else ""))
     if warn:
         out["warning"] = warn
+    return out
+
+
+@mcp.tool()
+def use_job(key: str = "") -> dict:
+    """Point this machine at one job (by title or id) so a later pull_chunk() with
+    no arguments continues that book. With `key` empty, just report which job is
+    current."""
+    if not key.strip():
+        cur = _current_job()
+        if not cur:
+            return {"ok": True, "current": None,
+                    "unfinished": [_job_brief(j) for j in _unfinished_jobs()]}
+        return {"ok": True, "current": _job_brief(cur)}
+    job, err = _resolve_job(key)
+    if err:
+        return err
+    _set_current(job)
+    out = {"ok": True, "current": _job_brief(job)}
+    out.update(_next_prompt(job))
     return out
 
 

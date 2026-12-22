@@ -598,15 +598,23 @@ def main():
     assert "deliver(ticket=" in d41["next"], d41
     print("PASS R41 deliver by ticket alone:", d41["progress"])
 
-    # R42: without a job_id the server never guesses between several jobs
+    # R42: with no job_id the server picks deterministically — the job it was last
+    # pointed at (or the most recently touched one) — and lists the alternatives
     p42 = raw("pull_chunk", {})
-    if p42.get("error") == "ambiguous_job":
-        ids = [c["job_id"] for c in p42["candidates"]]
-        assert j41["job_id"] in ids and all(c["progress"] for c in p42["candidates"]), p42
-        print("PASS R42 ambiguous resume refused, %d candidates" % len(ids))
-    else:
-        assert p42["ok"] and p42.get("resumed") is True, p42
-        print("PASS R42 single unfinished job resumed:", p42["progress"])
+    assert p42["ok"] is True and p42["ticket"] == d41["ticket"], p42
+    print("PASS R42 no-arg resume is deterministic:", p42["progress"])
+
+    # R46: use_job pins a job, so several books can coexist without a prompt edit
+    j46 = tool("open_job", {"title": "second-book", "target_lang": "zh-CN",
+                            "chunk_chars": 100, "source_text": src37})
+    p46 = tool("pull_chunk", {})
+    assert p46["title"] == "second-book" and p46["progress"] == "0/3", p46
+    assert any(o["title"] == "ticket-only" for o in p46["other_jobs"]), p46.get("other_jobs")
+    sw46 = tool("use_job", {"key": "ticket-only"})
+    assert sw46["current"]["title"] == "ticket-only", sw46
+    p46b = tool("pull_chunk", {})
+    assert p46b["title"] == "ticket-only" and p46b["ticket"] == d41["ticket"], p46b
+    print("PASS R46 use_job switches between books:", p46b["title"])
 
     # R43: kill the server mid-job, restart, resume — same place, same book
     src43 = "\n\n".join([

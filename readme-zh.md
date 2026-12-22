@@ -19,7 +19,8 @@
 
 | 工具 | 作用 |
 | --- | --- |
-| `pull_chunk` | **推荐入口**。服务端决定下一块是哪个，只回：`ticket`（不透明票据）、原文、段落数、上一块原文尾部、术语表、进度 `12/51`，以及一句 `next` 告诉你下一步。`job_id` 可省略，默认取最新的未完成 job |
+| `use_job` | 把本机指针指向某个 job（标题或 id），之后 `pull_chunk()` 不带参数就翻这本；不带参数调用时只报告当前指向谁。多本书可以并存，不必改提示词 |
+| `pull_chunk` | **推荐入口**。服务端决定下一块是哪个，只回：`ticket`（不透明票据）、原文、段落数、上一块原文尾部、术语表、进度 `12/51`，以及一句 `next` 告诉你下一步。`job_id` 可省略：先看 `current.json` 指针，没有就用最近改动的未完成 job；存在其它未完成 job 时在 `other_jobs` 里列出，不阻塞 |
 | `deliver` | **推荐入口**。交回这张票的译文，`job_id` 也可省略——票自带身份。服务端做机械清洗（去 `译文：` 前缀、统一换行、单换行改空行）→ QC → 决定下一步：通过就返回**下一张票 + 它的原文 + 一句 `next`**；不通过就返回 `accepted:false` 和 `fix` 指令，票继续有效。最后一块通过时自动导出 |
 | `patch_chunk` | 只改一块里的某一段（`seq`、`para_index`）。单点返工不再重写整块 |
 | `open_job` | 开一个翻译 job：服务端按段落边界切块（默认 `chunk_chars=4000`），并返回**挖掘出的人名/地名候选**，便于在第 0 块之前就把术语表填好；同名**未完成** job 自动续用并合并新传入的术语表，已完成的不复用；`auto_export=True` 时最后一块通过即自动落盘 |
@@ -142,19 +143,22 @@ deliver(ticket, 译文)         ← 程序清洗 + QC + 决定下一步
 ## 翻译助手提示词（贴进 system prompt）
 
 ```
-你是翻译。
+你是翻译。任务状态全由 MCP 保管，你不需要记任何编号。
 
-反复做：把 pull_chunk 返回的 source 译成中文，用 deliver(ticket, text=译文) 交回。
+新书：open_job(title=书名, source_path=文件路径, target_lang="zh-CN")
+接着翻：pull_chunk()
 
-直到 finished: true 为止。不要解释，不要写脚本。
+之后反复：把返回的 source 译成中文 → deliver(ticket=上一步返回的 ticket, text=译文)，直到 finished: true。
+要换到另一本书：use_job(书名)。
+不要解释，不要写脚本。
 ```
 
-细节都写在工具描述和回执里（每次回执带 `next`、`fix`），提示词不重复它们。
+提示词里**没有任何 job 编号**：哪本书"当前"由磁盘上的 `current.json` 指针决定（`open_job`/`use_job` 写它），新会话一进来 `pull_chunk()` 就知道该翻哪本。
 
 ## 开发
 
 ```bash
-python smoke_test.py   # 端到端：stdio 握手 + 主流程 + 42 条回归（R1–R42）
+python smoke_test.py   # 端到端：stdio 握手 + 主流程 + 46 条回归（R1–R46）
 ```
 
 文件：`server.py`（MCP server）、`smoke_test.py`、`pyproject.toml`、`LICENSE`、`readme.md`（英文）。
