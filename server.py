@@ -1055,6 +1055,42 @@ def _export(job: dict, out_path: str = "", fmt: str = "md") -> dict:
             "holes": holes, "integrity": integ, "consistency": cons}
 
 
+def _all_jobs() -> list[dict]:
+    out = []
+    for jf in _jobs_dir().glob("*.json"):
+        try:
+            data = json.loads(jf.read_text(encoding="utf-8"))
+            out.append((str(data.get("created", "")), jf.stat().st_mtime, data))
+        except (OSError, ValueError):
+            continue
+    out.sort(key=lambda t: (t[0], t[1]), reverse=True)
+    return [t[2] for t in out]
+
+
+def _resolve_job(key: str) -> tuple[dict | None, dict | None]:
+    """Accept a job id or a job title. A title is the stable handle a prompt can
+    carry: reopening the same book resumes the same job under the same title,
+    while the random id changes."""
+    key = str(key or "").strip()
+    if not key:
+        return None, {"ok": False, "error": "job_required"}
+    direct, _ = _job(key)
+    if direct:
+        return direct, None
+    hits = [j for j in _all_jobs() if str(j.get("title", "")).strip().lower() == key.lower()]
+    if len(hits) == 1:
+        return hits[0], None
+    if len(hits) > 1:
+        return None, {"ok": False, "error": "ambiguous_job",
+                      "detail": f"标题 {key!r} 对应多个 job",
+                      "candidates": [_job_brief(h) for h in hits]}
+    known = _all_jobs()
+    return None, {"ok": False, "error": "job_not_found",
+                  "detail": f"没有 id 或标题为 {key!r} 的 job",
+                  "known": [_job_brief(j) for j in known][:10],
+                  "hint": "用 list_jobs 查看全部；pull_chunk() 不带参数可取唯一的未完成 job"}
+
+
 def _unfinished_jobs() -> list[dict]:
     """All jobs that still have work, newest first."""
     out = []
@@ -1196,7 +1232,7 @@ def pull_chunk(job_id: str = "") -> dict:
     After translating, call deliver(ticket=..., text=...)."""
     resumed = False
     if job_id.strip():
-        job, err = _job(job_id)
+        job, err = _resolve_job(job_id)
     else:
         cands = _unfinished_jobs()
         if not cands:
@@ -1268,7 +1304,7 @@ def deliver(job_id: str = "", ticket: str = "", text: str = "") -> dict:
     are in the reply; refused → `fix` says what to change and the ticket stays
     valid; finished → the book is already exported."""
     if job_id.strip():
-        job, err = _job(job_id)
+        job, err = _resolve_job(job_id)
     else:
         job, err = _job_by_ticket(ticket)
     if err:

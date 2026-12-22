@@ -672,7 +672,16 @@ def main():
     assert again44["ticket"] == t44 and again44["retry"] == 0, again44
     print("PASS R44 retry_deferred requeues:", fix44["requeued"])
 
+    # R45: a job can be addressed by title, which survives a re-open (ids don't)
+    p45 = tool("pull_chunk", {"job_id": "ticket-only"})
+    assert p45["ok"] and p45["source"], p45
+    bad45 = raw("pull_chunk", {"job_id": "no-such-book"})
+    assert bad45["ok"] is False and bad45["error"] == "job_not_found", bad45
+    assert any(k["title"] == "ticket-only" for k in bad45["known"]), bad45["known"]
+    print("PASS R45 title resolves, unknown key lists jobs:", len(bad45["known"]))
+
     proc.terminate()
+
     print("SMOKE PASS")
 
 
