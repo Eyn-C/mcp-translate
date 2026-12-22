@@ -296,7 +296,7 @@ def main():
     print("PASS R18 ru->en:", s18["status"])
 
     # R19: next_chunk carries the previous chunk's tail forward (context continuity)
-    j19 = tool("open_job", {"title": "tail", "target_lang": "zh-CN",
+    j19 = tool("open_job", {"title": "tail", "target_lang": "zh-CN", "force": True,
                             "source_text": SRC, "chunk_chars": 200})
     assert j19["chunks_total"] >= 3, j19
     c19a = tool("next_chunk", {"job_id": j19["job_id"]})
@@ -587,7 +587,7 @@ def main():
     print("PASS R40 finish auto-exports:", Path(d40["export"]["path"]).name)
 
     # R41: deliver works with the ticket alone — no job_id, no index, no sha
-    j41 = tool("open_job", {"title": "ticket-only", "target_lang": "zh-CN",
+    j41 = tool("open_job", {"title": "ticket-only", "target_lang": "zh-CN", "force": True,
                             "chunk_chars": 100, "source_text": src37})
     p41 = tool("pull_chunk", {"job_id": j41["job_id"]})
     assert p41["para_count"] == 1 and p41["progress"] == "0/3", p41
@@ -605,7 +605,7 @@ def main():
     print("PASS R42 no-arg resume is deterministic:", p42["progress"])
 
     # R46: use_job pins a job, so several books can coexist without a prompt edit
-    j46 = tool("open_job", {"title": "second-book", "target_lang": "zh-CN",
+    j46 = tool("open_job", {"title": "second-book", "target_lang": "zh-CN", "force": True,
                             "chunk_chars": 100, "source_text": src37})
     p46 = tool("pull_chunk", {})
     assert p46["title"] == "second-book" and p46["progress"] == "0/3", p46
@@ -701,8 +701,25 @@ def main():
     j47b = tool("open_job", {"title": "命名-测试", "target_lang": "zh-CN",
                              "chunk_chars": 100,
                              "source_text": "Only one paragraph here, short enough to be a single chunk."})
-    assert j47b["job_id"] == "命名-测试-2", j47b["job_id"]
-    print("PASS R47 identity is the title:", j47["job_id"], "->", j47b["job_id"])
+    assert j47b["job_id"] == "命名-测试" and j47b["finished"] is True, j47b
+    j47c = tool("open_job", {"title": "命名-测试", "target_lang": "zh-CN", "force": True,
+                             "chunk_chars": 100,
+                             "source_text": "Only one paragraph here, short enough to be a single chunk."})
+    assert j47c["job_id"] == "命名-测试-2", j47c["job_id"]
+    print("PASS R47 identity is the title:", j47["job_id"], "-> finished re-open stays, force ->", j47c["job_id"])
+
+    # R49: the same book under a differently guessed title must resume the job in
+    # flight, never fork a second copy (that fork cost a real 24/51 job earlier)
+    src49 = ("Chapter one opens on the road.\n\nThe second paragraph mentions the "
+             "Forest Service and a man called Arron.\n\nA third paragraph closes it.")
+    a49 = tool("open_job", {"title": "Book One", "source_text": src49, "chunk_chars": 100})
+    t49 = tool("pull_chunk", {"job_id": a49["job_id"]})
+    d49 = tool("deliver", {"ticket": t49["ticket"], "text": "第一章从路上开始。\n\n第二段提到林业局和一个叫亚伦的人。\n\n第三段收尾。"})
+    assert d49["ok"], d49
+    b49 = tool("open_job", {"title": "Arron's Chronicles (Mg, gg, inc)",
+                            "source_text": src49, "chunk_chars": 100})
+    assert b49["job_id"] == a49["job_id"] and b49["resumed"] is True, b49
+    print("PASS R49 retitled reopen resumes the same job:", b49["job_id"])
 
     # R48: several patch_chunk calls in one turn must all land. Parallel writers
     # used to share one ".json.tmp" and die with PermissionError, which surfaced

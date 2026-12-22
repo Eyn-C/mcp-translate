@@ -177,6 +177,25 @@ def _serialized(arg: str | None = "job_id"):
 
 
 
+def _norm_source(text: str) -> str:
+    return "\n\n".join(p for p in _PARA_SPLIT.split(text) if p.strip())
+
+
+def _source_fp_text(text: str) -> str:
+    """Fingerprint of a source text, independent of how it gets chunked."""
+    return hashlib.sha1(_norm_source(text).encode("utf-8")).hexdigest()
+
+
+def _source_fp(job: dict) -> str:
+    """Fingerprint of a job's source. Older jobs get it derived from the chunks
+    they already hold, so identity survives without a migration step."""
+    fp = job.get("source_sha")
+    if fp:
+        return fp
+    return hashlib.sha1("\n\n".join(c["source"] for c in job.get("chunks") or [])
+                        .encode("utf-8")).hexdigest()
+
+
 # ---------------------------------------------------------------- chunking
 
 _PARA_SPLIT = re.compile(r"\n\s*\n")
@@ -687,48 +706,66 @@ def _recent_source_files(limit: int = 8) -> list[dict]:
     return out
 
 
+def _resume_job(data: dict, glossary: dict | None = None, note: str = "") -> dict:
+    """Make `data` the current job (optionally merging glossary) and describe it."""
+    merged: list[str] = []
+    if glossary:
+        incoming = {str(k): str(v) for k, v in glossary.items() if str(k).strip()}
+        merged = [k for k, v in incoming.items()
+                  if (data.get("glossary") or {}).get(k) != v]
+        if merged:
+            data.setdefault("glossary", {}).update({k: incoming[k] for k in merged})
+            data.setdefault("glossary_added", {}).update(
+                {k: time.strftime("%Y-%m-%dT%H:%M:%S") for k in merged})
+            data["glossary_rev"] = int(data.get("glossary_rev", 0)) + 1
+            _write(data)
+    _set_current(data)
+    return {"ok": True, "job_id": data["id"], "title": data.get("title"),
+            "resumed": True,
+            "chunks_total": len(data["chunks"]),
+            "next_index": _cursor(data),
+            "done": len(_submitted(data)),
+            "glossary_size": len(data.get("glossary") or {}),
+            "glossary_merged": sorted(merged),
+            "name_candidates": data.get("name_candidates")
+            or _name_candidates(data["chunks"], data.get("glossary")),
+            "note": note or f"unfinished job resumed (title: {data.get('title')!r})"}
+
+
 @mcp.tool()
 @_serialized(None)
 def open_job(title: str, source_text: str = "", source_path: str = "",
              target_lang: str = "zh-CN", style_guide: str = "",
              glossary: dict | None = None, chunk_chars: int = 4000,
-             auto_export: bool = True) -> dict:
+             auto_export: bool = True, force: bool = False) -> dict:
     """Open (or resume) a translation job. Provide source_text OR source_path.
     Chunks the source at paragraph boundaries server-side (default 4000 chars:
-    fewer round trips on a long book). A finished job is never resumed: the same
-    title starts a fresh job once the old one is done. Re-opening an unfinished
-    job with the same title resumes it."""
+    fewer round trips on a long book). Identity is the SOURCE: if an unfinished
+    job already covers exactly this text, that job is resumed no matter what
+    title you pass, so guessing a different title cannot fork the work. Pass
+    force=true to start a fresh job anyway."""
     if not title.strip():
         return {"ok": False, "error": "title is required"}
     if chunk_chars < 100:
         return {"ok": False, "error": "chunk_chars must be >= 100"}
 
-    for jf in sorted(_jobs_dir().glob("*.json")):
-        try:
-            data = json.loads(jf.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            continue  # skip corrupt job files instead of failing the whole call
-        if data.get("title") == title and _cursor(data) is not None:
-            merged: list[str] = []
-            if glossary:
-                incoming = {str(k): str(v) for k, v in glossary.items() if str(k).strip()}
-                merged = [k for k, v in incoming.items()
-                          if (data.get("glossary") or {}).get(k) != v]
-                if merged:
-                    data.setdefault("glossary", {}).update({k: incoming[k] for k in merged})
-                    data.setdefault("glossary_added", {}).update(
-                        {k: time.strftime("%Y-%m-%dT%H:%M:%S") for k in merged})
-                    data["glossary_rev"] = int(data.get("glossary_rev", 0)) + 1
-                    _write(data)
-            _set_current(data)
-            return {"ok": True, "job_id": data["id"], "resumed": True,
-                    "chunks_total": len(data["chunks"]),
-                    "next_index": _cursor(data),
-                    "glossary_size": len(data.get("glossary") or {}),
-                    "glossary_merged": sorted(merged),
-                    "name_candidates": data.get("name_candidates")
-                    or _name_candidates(data["chunks"], data.get("glossary")),
-                    "note": "unfinished job with same title resumed"}
+    if not source_text and not source_path:
+        # "continue the book" is a legitimate call: resume whatever is unfinished
+        # under this title instead of demanding the file again
+        for jf in sorted(_jobs_dir().glob("*.json")):
+            try:
+                data = json.loads(jf.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if data.get("title") == title and _cursor(data) is not None:
+                return _resume_job(data, glossary, note="unfinished job with same title resumed")
+        known = [{"job_id": j["id"], "title": j.get("title"), "done": len(_submitted(j)),
+                  "chunks": len(j["chunks"])} for j in _all_jobs()
+                 if _cursor(j) is not None]
+        return {"ok": False, "error": f"no unfinished job titled {title!r}",
+                "unfinished_jobs": known,
+                "hint": "pass source_path (or source_text) to open a new job, "
+                        "or use_job(key=...) to pick one of unfinished_jobs"}
 
     if bool(source_text) == bool(source_path):
         return {"ok": False, "error": "provide exactly one of source_text / source_path"}
@@ -745,11 +782,35 @@ def open_job(title: str, source_text: str = "", source_path: str = "",
     if not text.strip():
         return {"ok": False, "error": "source is empty"}
 
+    # identity is the source text, not the title: a model that re-reads the file
+    # and guesses a different title must land back on the job already in flight
+    fp = _source_fp_text(text)
+    for jf in ([] if force else sorted(_jobs_dir().glob("*.json"))):
+        try:
+            data = json.loads(jf.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue  # skip corrupt job files instead of failing the whole call
+        if _source_fp(data) != fp:
+            continue
+        if _cursor(data) is None:          # finished copy of the same source
+            if force:
+                continue
+            return {"ok": True, "job_id": data["id"], "title": data.get("title"),
+                    "resumed": True, "finished": True,
+                    "chunks_total": len(data["chunks"]),
+                    "done": len(_submitted(data)),
+                    "note": "this source is already fully translated; call export_job, "
+                            "or open_job(..., force=true) to start a fresh pass"}
+        return _resume_job(data, glossary,
+                           note="unfinished job for this same source resumed "
+                                f"(stored title: {data.get('title')!r})")
+
     chunks = build_chunks(text, chunk_chars)
     now = time.strftime("%Y-%m-%dT%H:%M:%S")
     job = {
         "id": _free_job_id(title),
         "title": title,
+        "source_sha": fp,
         "target_lang": target_lang,
         "style_guide": style_guide,
         "glossary": glossary or {},
