@@ -736,7 +736,7 @@ def _resume_job(data: dict, glossary: dict | None = None, note: str = "") -> dic
 @_serialized(None)
 def open_job(title: str, source_text: str = "", source_path: str = "",
              target_lang: str = "zh-CN", style_guide: str = "",
-             glossary: dict | None = None, chunk_chars: int = 4000,
+             glossary: dict | None = None, chunk_chars: int = 10000,
              auto_export: bool = True, force: bool = False) -> dict:
     """Open (or resume) a translation job. Provide source_text OR source_path.
     Chunks the source at paragraph boundaries server-side (default 4000 chars:
@@ -1638,6 +1638,59 @@ def retry_deferred(job_id: str = "", seqs: list | None = None) -> dict:
                              if str(i) not in job["translations"]] + _deferred(job))}
     out.update(_next_prompt(job))
     return out
+
+
+@mcp.tool()
+@_serialized("job_id")
+def rechunk(job_id: str, from_seq: int, chunk_chars: int = 10000) -> dict:
+    """Re-cut the not-yet-translated tail of a job with a bigger (or smaller)
+    chunk size, mid-flight. Everything before from_seq keeps its translation;
+    everything from from_seq on is re-split and has to be translated again.
+    The source text is verified byte-identical after the re-cut, so this only
+    moves the split points — it never alters the book."""
+    job, err = _job(job_id)
+    if err:
+        return err
+    total = len(job["chunks"])
+    if not isinstance(from_seq, int) or isinstance(from_seq, bool) \
+            or not 0 <= from_seq <= total:
+        return {"ok": False, "error": f"from_seq must be 0..{total}, got {from_seq!r}"}
+    if chunk_chars < 100:
+        return {"ok": False, "error": "chunk_chars must be >= 100"}
+    if from_seq >= total:
+        return {"ok": False, "error": "nothing left to re-cut (from_seq == total)"}
+
+    before = "\n\n".join(c["source"] for c in job["chunks"])
+    before_sha = hashlib.sha1(before.encode("utf-8")).hexdigest()
+    tail = "\n\n".join(c["source"] for c in job["chunks"][from_seq:])
+    rebuilt = job["chunks"][:from_seq] + [
+        {"index": 0, "source": "\n\n".join(ps), "para_count": len(ps),
+         "chars": sum(len(p) for p in ps)}
+        for ps in build_chunks(tail, chunk_chars)]
+    for i, c in enumerate(rebuilt):
+        c["index"] = i
+    after = "\n\n".join(c["source"] for c in rebuilt)
+    if hashlib.sha1(after.encode("utf-8")).hexdigest() != before_sha:
+        return {"ok": False, "error": "re-cut would change the source text; aborted"}
+
+    dropped = sorted(int(k) for k in job["translations"] if int(k) >= from_seq)
+    for k in [str(i) for i in dropped]:
+        job["translations"].pop(k, None)
+    pulls = job.get("pulls") or {}
+    for k in [k for k in pulls if str(k).isdigit() and int(k) >= from_seq]:
+        pulls.pop(k, None)
+    job["chunks"] = rebuilt
+    job["chunk_chars"] = chunk_chars
+    _write(job)
+    return {"ok": True, "job_id": job["id"],
+            "chunks_before": total, "chunks_after": len(rebuilt),
+            "from_seq": from_seq, "chunk_chars": chunk_chars,
+            "dropped_translations": dropped,
+            "done": len(_submitted(job)), "total": len(rebuilt),
+            "next_index": _cursor(job),
+            "source_unchanged": True,
+            "note": f"tail re-cut at {chunk_chars} chars/chunk; "
+                    "translations before from_seq untouched"}
 
 
 @mcp.tool()

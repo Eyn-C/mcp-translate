@@ -23,7 +23,7 @@
 | `pull_chunk` | **推荐入口**。服务端决定下一块是哪个，只回：`ticket`（不透明票据）、原文、段落数、上一块原文尾部、术语表、进度 `12/51`，以及一句 `next` 告诉你下一步。`job_id` 可省略：先看 `current.json` 指针，没有就用最近改动的未完成 job；存在其它未完成 job 时在 `other_jobs` 里列出，不阻塞 |
 | `deliver` | **推荐入口**。交回这张票的译文，`job_id` 也可省略——票自带身份。服务端做机械清洗（去 `译文：` 前缀、统一换行、单换行改空行）→ QC → 决定下一步：通过就返回**下一张票 + 它的原文 + 一句 `next`**；不通过就返回 `accepted:false` 和 `fix` 指令，票继续有效。最后一块通过时自动导出 |
 | `patch_chunk` | 只改一块里的某一段（`seq`、`para_index`）。单点返工不再重写整块 |
-| `open_job` | 开一个翻译 job：服务端按段落边界切块（默认 `chunk_chars=4000`），并返回**挖掘出的人名/地名候选**，便于在第 0 块之前就把术语表填好；同名**未完成** job 自动续用并合并新传入的术语表，已完成的不复用；`auto_export=True` 时最后一块通过即自动落盘 |
+| `open_job` | 开一个翻译 job：服务端按段落边界切块（默认 `chunk_chars=10000`），并返回**挖掘出的人名/地名候选**，便于在第 0 块之前就把术语表填好；同**源文**未完成 job 自动续用（标题猜错也接回原任务）并合并新传入的术语表，已完成的不复用；`force=true` 强制另起；`auto_export=True` 时最后一块通过即自动落盘 |
 | `next_chunk` | 取当前待翻块（原文 + 段落数 + 目标语言 + `chunk_sha` 指纹 + 原文开头 + 术语表 + 前文滚动摘要 + 上一块原文尾部/译文尾部/状态 + 延后块列表 + 上次未过的 findings）。手动挡，兼容旧提示词 |
 | `next_chunks` | 一次取 ≤5 块（各带 `frame` 与原文），配 `submit_frames` 做批处理，51 块的书 17 轮跑完 |
 | `submit_translation` | 提交单帧译文。`chunk_index=-1` 表示“当前待翻块”；把 `next_chunk` 给的整个 `frame` 传回来，`job_id`、`seq`、`source_sha`、`prev_source_sha` 会在**写入前**全部校验（`wrong_job` / `wrong_slot` / `broken_chain`），译文不可能落到别的块槽位。服务端跑确定性 QC，并以 `text_sha` 校验和入库；回执直接带下一块原文（`next_source`） |
@@ -32,6 +32,7 @@
 | `list_jobs` | 列出所有 job（id/标题/进度），新会话不必记得 job_id |
 | `check_consistency` | 跨块审计每个术语：列出源文含该词、但译文用了别的译法的块（含"术语是后补的、前面块早于它"的情况） |
 | `export_job` | 导出成品（md/txt），并报告缺失块、QC 未过块与术语漂移 |
+| `rechunk` | 中途给**未翻译的尾部**换块大小（如 4000→10000）：`from_seq` 之前的译文原样保留，源文校验为逐字节一致，只移动切分点 |
 | `add_glossary` | 中途补术语 |
 
 所有工具在 job 不存在时返回 `{"ok": false, "error": "job not found: ..."}`，不会抛异常。

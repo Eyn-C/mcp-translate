@@ -756,6 +756,23 @@ def main():
     assert landed == list(range(6)), landed
     print("PASS R48 six concurrent patches all landed:", len(landed))
 
+    # R50: rechunk re-cuts only the tail — finished chunks keep their text, the
+    # source stays byte-identical, and the queue continues from the new layout
+    src50 = "\n\n".join(f"Paragraph {i} of the rechunk test, padded so the file spans several chunks."
+                        for i in range(40))
+    j50 = tool("open_job", {"title": "rechunk-test", "source_text": src50, "chunk_chars": 400})
+    total50 = j50["chunks_total"]
+    t50 = tool("pull_chunk", {"job_id": j50["job_id"]})
+    okay50 = "\n\n".join("这一段已经译好了，内容足够长以通过比例检查。" for _ in range(t50["para_count"]))
+    d50 = tool("deliver", {"ticket": t50["ticket"], "text": okay50})
+    assert d50["accepted"] is True, d50
+    r50 = tool("rechunk", {"job_id": j50["job_id"], "from_seq": 1, "chunk_chars": 3000})
+    assert r50["ok"] and r50["chunks_after"] < total50 and r50["source_unchanged"], r50
+    assert r50["dropped_translations"] == [], r50
+    p50 = tool("pull_chunk", {"job_id": j50["job_id"]})
+    assert p50["done"] == 1 and p50["total"] == r50["chunks_after"], p50
+    print("PASS R50 rechunk keeps finished work:", total50, "->", r50["chunks_after"], "chunks")
+
     proc.terminate()
 
     print("SMOKE PASS")

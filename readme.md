@@ -19,7 +19,7 @@ Long-session translation degrades: history dilutes the context, the model imitat
 
 | Tool | Purpose |
 | --- | --- |
-| `open_job` | Start a job: chunks the source at paragraph boundaries (default `chunk_chars=4000`) and returns **mined name candidates** (recurring proper nouns) so the glossary can be filled before chunk 0. Re-opening an **unfinished** job with the same title resumes it and merges any new glossary; a finished job is never reused |
+| `open_job` | Start a job: chunks the source at paragraph boundaries (default `chunk_chars=10000`) and returns **mined name candidates** (recurring proper nouns) so the glossary can be filled before chunk 0. Re-opening an **unfinished** job for the same source resumes it (even if the title differs) and merges any new glossary; a finished job is not reused unless `force=true` |
 | `next_chunk` | Fetch the current pending chunk (source + paragraph count + target language + `chunk_sha` + `source_head` + glossary + rolling summary + previous chunk's source tail / translation tail / status + deferred list + findings from the last failed attempt) |
 | `submit_translation` | Submit one translation frame. `chunk_index=-1` means "the pending chunk". Pass the whole `frame` from `next_chunk`: `job_id`, `seq`, `source_sha` and `prev_source_sha` are validated **before anything is written** (`wrong_job` / `wrong_slot` / `broken_chain`), so a translation cannot land in another chunk's slot. Server runs deterministic QC and stores the payload with a `text_sha` checksum |
 | `submit_frames` | Batch-submit several frames (out-of-order allowed); every frame gets its own ACK/NACK, so one bad frame never blocks the good ones |
@@ -27,6 +27,7 @@ Long-session translation degrades: history dilutes the context, the model imitat
 | `list_jobs` | List all jobs (id/title/progress) so a new session need not remember job ids |
 | `check_consistency` | Audit every glossary term across all submitted chunks and report chunks whose rendering drifted (including chunks translated before the term was added) |
 | `export_job` | Export the result (md/txt), reporting missing chunks, QC-flagged chunks and glossary drift |
+| `rechunk` | Change the chunk size for the **untranslated tail** mid-flight (e.g. 4000→10000): translations before `from_seq` are kept, the source is verified byte-identical, only the split points move |
 | `add_glossary` | Add or override glossary terms mid-job |
 
 Every tool answers `{"ok": false, "error": "job not found: ..."}` for an unknown job instead of raising.
