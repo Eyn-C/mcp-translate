@@ -602,10 +602,19 @@ def _qc_with_repair(job: dict, idx: int, src_paras: list[str], trans: str,
     findings = _qc(src_paras, trans, glossary, job["target_lang"], soft)
     if not any(f["kind"] == "glossary_miss" and f["level"] == "error" for f in findings):
         return trans, findings, []
-    fixed, repaired = _repair_misses(job, idx, trans, findings)
+    fixed, repaired, pending = _repair_misses(job, idx, trans, findings)
     if not repaired:
         return trans, findings, []
-    return fixed, _qc(src_paras, fixed, glossary, job["target_lang"], soft), repaired
+    after = _qc(src_paras, fixed, glossary, job["target_lang"], soft)
+    if any(f["level"] == "error" for f in after):
+        # the text is going back to the model, so nothing it told us about the
+        # book survives — including the alias this repair just guessed
+        return trans, findings, []
+    for term, alias in pending:
+        known = job.setdefault("glossary_aliases", {}).setdefault(term, [])
+        if alias not in known:
+            known.append(alias)
+    return fixed, after, repaired
 
 def _soft_terms(job: dict) -> set[str]:
     """Renderings the server guessed in one chunk: warn, never block, until a
@@ -645,8 +654,11 @@ def _swap_latin(trans: str, term: str, tgt: str) -> tuple[str, int]:
         # url or a dotted/deep path marks the term as part of something bigger.
         before = trans[max(0, m.start() - 16):m.start()]
         after = trans[m.end():m.end() + 4]
+        # "Ford." ends a sentence and must be replaced; only a dot/hyphen that is
+        # followed by more latin is a domain or a model number ("Ford.com",
+        # "Ford-150") and has to be left alone
         if (re.search(r"(https?://|www\.|[A-Za-z0-9_@/.-]$)", before, re.IGNORECASE)
-                or after[:1] in (".", "/", "-", "_")):
+                or re.match(r"[./_\-][A-Za-z0-9]", after)):
             continue
         out.append(trans[last:m.start()])
         out.append(tgt)
@@ -666,9 +678,12 @@ def _swap_alias(job: dict, idx: int, trans: str, term: str, tgt: str) -> tuple[s
     exactly as often as the term does in the source — the same evidence the
     learner uses — and only when that candidate is unique.
     """
+    # never touch a string that is already the agreed rendering of some *other*
+    # term: that is how 卡尔 would be rewritten to 米拉 by a count coincidence
+    taken = {str(v) for k, v in (job.get("glossary") or {}).items() if k != term}
     known = (job.get("glossary_aliases") or {}).get(term) or []
     for alias in known:
-        if alias and alias in trans and alias != tgt:
+        if alias and alias in trans and alias != tgt and alias not in taken:
             return trans.replace(alias, tgt), trans.count(alias), alias
     src = job["chunks"][idx]["source"]
     want = _count_term(src, term)
@@ -676,7 +691,7 @@ def _swap_alias(job: dict, idx: int, trans: str, term: str, tgt: str) -> tuple[s
         return trans, 0, ""
     counts, _first = _cjk_counts(trans)
     cands = [t for t, c in counts.items()
-             if c == want and _name_like(t) and t != tgt
+             if c == want and _name_like(t) and t != tgt and t not in taken
              and tgt not in t and t not in tgt]
     cands = [t for t in cands if not any(t != o and t in o for o in cands)]
     if len(cands) != 1:
@@ -685,14 +700,20 @@ def _swap_alias(job: dict, idx: int, trans: str, term: str, tgt: str) -> tuple[s
     return trans.replace(alias, tgt), trans.count(alias), alias
 
 
-def _repair_misses(job: dict, idx: int, trans: str, findings: list[dict]) -> tuple[str, list[dict]]:
+def _repair_misses(job: dict, idx: int, trans: str,
+                   findings: list[dict]) -> tuple[str, list[dict], list[tuple[str, str]]]:
     """Try to satisfy the term misses mechanically before asking the model for a
-    rewrite. Returns the (possibly edited) text and what was changed, so the
-    receipt can say exactly what the server touched."""
+    rewrite.
+
+    Returns the (possibly edited) text, what was changed, and the aliases that
+    were only *proposed* — a translation that still fails QC gets thrown away, so
+    an alias read off it must not become a fact about the book. Longest term
+    first: `Ram 1500` has to be handled before `Ram`, or the short one eats it."""
     fixed: list[dict] = []
-    for f in findings:
-        if f.get("kind") != "glossary_miss" or f.get("level") != "error":
-            continue
+    pending: list[tuple[str, str]] = []
+    misses = [f for f in findings
+              if f.get("kind") == "glossary_miss" and f.get("level") == "error"]
+    for f in sorted(misses, key=lambda f: -len(str(f.get("term") or ""))):
         term, tgt = str(f.get("term") or ""), str(f.get("expected") or "")
         if not term or not tgt:
             continue
@@ -704,11 +725,10 @@ def _repair_misses(job: dict, idx: int, trans: str, findings: list[dict]) -> tup
         new, n, alias = _swap_alias(job, idx, trans, term, tgt)
         if n:
             trans = new
-            aliases = job.setdefault("glossary_aliases", {}).setdefault(term, [])
-            if alias and alias not in aliases:
-                aliases.append(alias)
+            if alias:
+                pending.append((term, alias))
             fixed.append({"term": term, "via": "alias", "from": alias, "count": n})
-    return trans, fixed
+    return trans, fixed, pending
 
 
 def _promote_learned(job: dict) -> dict:
@@ -881,6 +901,8 @@ def _qc(src_paras: list[str], trans: str, glossary: dict, target_lang: str,
     for term, tgt in glossary.items():
         if not _contains_term(src_joined, term):
             continue
+        if _nested_only(src_joined, term, glossary):
+            continue
         if _term_rendered(trans, term, str(tgt)):
             continue
         # point at the paragraphs that need the term so a chat client can repair
@@ -974,6 +996,18 @@ def _term_rendered(trans: str, term: str, tgt: str) -> bool:
     return False
 
 
+def _nested_only(src: str, term: str, glossary: dict) -> bool:
+    """Every occurrence of `term` sits inside a longer glossary term that also
+    occurs here — `Ram` inside `Ram 1500`. The longer entry carries the meaning,
+    so the nested one is neither missing nor drifted."""
+    inner = _count_term(src, term)
+    if not inner:
+        return False
+    covered = sum(_count_term(src, longer) for longer in glossary
+                  if longer != term and len(longer) > len(term) and term in longer)
+    return covered >= inner
+
+
 def _log_attempt(prev: dict, level: str, findings: list[dict],
                  secs: float | None, keep: int = 8) -> list[dict]:
     """One line per delivery, kept on the chunk.
@@ -1051,6 +1085,8 @@ def _consistency(job: dict, limit: int = 20) -> dict:
         hits = [i for i in range(total) if _contains_term(sources[i], term)]
         if not hits:
             continue
+        hits = [i for i in hits
+                if not _nested_only(job["chunks"][i]["source"], term, glossary)]
         pending.update(i for i in hits if str(i) not in trans)
         bad = [i for i in hits if str(i) in trans
                and not _term_rendered(trans[str(i)]["text"], term, str(tgt))]
@@ -1315,7 +1351,9 @@ def open_job(title: str, source_text: str = "", source_path: str = "",
         other, oerr = _resolve_job(glossary_from)
         if oerr:
             return oerr
-        seed.update(other.get("glossary") or {})
+        own = other.get("glossary_shadow") or {}
+        seed.update({k: v for k, v in (other.get("glossary") or {}).items()
+                     if k not in own})
         inherited_from = other["id"]
     seed.update({str(k): str(v) for k, v in (glossary or {}).items() if str(k).strip()})
     seed, overridden = _apply_global_glossary(seed)
@@ -1329,7 +1367,11 @@ def open_job(title: str, source_text: str = "", source_path: str = "",
             except (OSError, ValueError):
                 continue
             if data.get("title") == title and _cursor(data) is not None:
-                return _resume_job(data, seed or glossary,
+                # `_resume_job` re-applies the account glossary itself (honouring
+                # this job's shadow), so passing the already-folded seed would let
+                # it override a book-local rendering
+                return _resume_job(data, glossary or {k: v for k, v in seed.items()
+                                                     if k not in (data.get("glossary_shadow") or {})},
                                    note="unfinished job with same title resumed",
                                    pause_every=pause_every)
         known = [{"job_id": j["id"], "title": j.get("title"), "done": len(_submitted(j)),
@@ -1674,6 +1716,8 @@ def patch_chunk(job_id: str, seq: int, para_index: int, text: str) -> dict:
                 "text_sha": _sha(new_text), "patched": True,
                 "at": time.strftime("%Y-%m-%dT%H:%M:%S"),
                 **({"repaired": repaired} if repaired else {})})
+    if not repaired:
+        rec.pop("repaired", None)
     _write(job)
     out = {"ok": True, "ack": True, "seq": seq, "para_index": para_index,
            "status": level, "findings": findings,
@@ -2476,6 +2520,8 @@ def add_glossary(job_id: str, pairs: dict, job_only: bool = False) -> dict:
         for k, v in clean.items():
             if k in contract and contract[k] != v:
                 shadow[k] = v
+            elif k in shadow and contract.get(k) == v:
+                shadow.pop(k)      # asking for the series value again lifts the shadow
     clashes = [] if job_only else [
         {"term": k, "asked": v, "using": contract[k]}
         for k, v in clean.items() if k in contract and contract[k] != v]

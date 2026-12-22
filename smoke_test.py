@@ -1128,6 +1128,71 @@ def main():
     assert g70b["Arron"] == "阿伦", g70b       # a resume must not undo the shadow
     print("PASS R70 book-local rendering shadows the series default:", r70["glossary_shadow"])
 
+    # R71: a repair that still fails QC changes nothing. The alias was read off a
+    # translation that gets thrown away, so it must not become a fact about the
+    # book — otherwise one bad attempt rewrites every later chunk
+    j71 = tool("open_job", {"title": "audit-rollback",
+                            "source_text": "Mira set the trap, Mira waited by the fence "
+                                           "and Mira counted the birds.",
+                            "chunk_chars": 4000, "glossary": {"Mira": "米拉"}})
+    p71 = tool("pull_chunk", {"job_id": j71["job_id"]})
+    d71 = tool("deliver", {"ticket": p71["ticket"],
+                           "text": "米娜设好陷阱，米娜在栅栏边等着，米娜数着鸟。\n\n"
+                                   "这一句是多余的。"})
+    assert d71["accepted"] is False, d71
+    assert "repaired" not in d71, d71
+    jf71 = Path(TMP) / "state" / "jobs" / f"{j71['job_id']}.json"
+    saved71 = json.loads(jf71.read_text(encoding="utf-8"))
+    assert not saved71.get("glossary_aliases"), saved71.get("glossary_aliases")
+    print("PASS R71 a rejected repair teaches nothing:",
+          saved71.get("glossary_aliases") or {})
+
+    # R72: an alias may never be another term's agreed rendering. Here the model
+    # used 卡尔 for Mira — replacing on a count coincidence would delete a real
+    # character from the book, so nothing is touched and the chunk is refused
+    j72 = tool("open_job", {"title": "audit-hijack",
+                            "source_text": "Mira met Carl, Mira paid Carl and Mira left Carl.",
+                            "chunk_chars": 4000,
+                            "glossary": {"Mira": "米拉", "Carl": "卡尔"}})
+    p72 = tool("pull_chunk", {"job_id": j72["job_id"]})
+    d72 = tool("deliver", {"ticket": p72["ticket"],
+                           "text": "卡尔见了卡尔，卡尔付钱给卡尔，卡尔离开了卡尔。"})
+    assert d72["accepted"] is False, d72
+    assert "repaired" not in d72, d72
+    print("PASS R72 an alias never eats another term's rendering")
+
+    # R73: a term nested in a longer one is the longer one's business. `Ram`
+    # inside `Ram 1500` must not stay in the queue forever, and the long form has
+    # to be repaired before the short form can eat it
+    j73 = tool("open_job", {"title": "audit-nested", "chunk_chars": 4000,
+                            "source_text": "Ram 1500 pulled up and the driver waved.",
+                            "glossary": {"Ram": "拉姆", "Ram 1500": "公羊1500"}})
+    p73 = tool("pull_chunk", {"job_id": j73["job_id"]})
+    d73 = tool("deliver", {"ticket": p73["ticket"],
+                           "text": "Ram 1500 停下车，司机挥了挥手。"})
+    assert d73["accepted"] is True, d73
+    assert d73["repaired"] == [{"term": "Ram 1500", "via": "latin", "count": 1}], d73
+    assert not (d73.get("findings") or []), d73
+    print("PASS R73 nested term leaves the long form alone:", d73["repaired"])
+
+    # R74: a sentence-final full stop is punctuation, not a domain. "Ford." at the
+    # end of a sentence has to be swapped like any other occurrence
+    j74 = tool("open_job", {"title": "audit-period", "chunk_chars": 4000,
+                            "source_text": "He drives a Ford.",
+                            "glossary": {"Ford": "福特"}})
+    p74 = tool("pull_chunk", {"job_id": j74["job_id"]})
+    d74 = tool("deliver", {"ticket": p74["ticket"], "text": "他开的是一辆Ford."})
+    assert d74["accepted"] is True and d74["repaired"][0]["count"] == 1, d74
+    print("PASS R74 full stop does not block the swap:", d74["repaired"])
+
+    # R75: a book-local rendering stays in its book — inheriting another volume's
+    # table must not drag 阿伦 along into volume three
+    j75 = tool("open_job", {"title": "audit-inherit", "chunk_chars": 4000,
+                            "source_text": "Arron waved.", "glossary_from": j70["job_id"]})
+    g75 = tool("glossary_lookup", {"job_id": j75["job_id"]})["glossary"]
+    assert g75["Arron"] == "亚伦", g75
+    print("PASS R75 inherited table skips the donor's shadows:", g75["Arron"])
+
     proc.terminate()
 
     print("SMOKE PASS")
