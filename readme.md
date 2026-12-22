@@ -182,7 +182,7 @@ This repository is MIT-licensed (see `LICENSE`). It stands on other people's wor
 | [Model Context Protocol specification](https://modelcontextprotocol.io) (incl. SEP-2577) | specification text | The statements about sampling's current status (deprecated from 2026-07-28, kept for at least 12 months) in `check_sampling` and the Roadmap follow the spec |
 | Cherry Studio | no code used | Client only: the translation loop runs inside it and the server is mounted through its config store; the field names in the "context settings" section come from its UI and docs |
 
-What we did *not* do is worth stating too: no source files from the projects above are vendored into `server.py`; no GPL or AGPL code was copied; the chunking, QC, state machine and ticket protocol in `server.py` and `smoke_test.py` are this repository's own work.
+What we did *not* do is worth stating too: no source files from the projects above are vendored into `server.py`; no GPL or AGPL code was copied; the chunking, QC, state machine and ticket protocol in `server.py` and `smoke_test.py` — and the one-shot capability probe `check_sampling` (which briefly existed as a separate `sampling-probe` server before being folded back in and deleted) — are this repository's own work, with no third-party origin to attribute.
 
 If an implementation from elsewhere is ever pulled in — even a dozen lines — the rule is: one provenance comment at the code, one row here as `file:line → source URL → licence`, and the licence text copied into `licenses/`. MIT only asks that the copyright notice and permission text be kept: as a dependency consumer we owe nothing extra, but the moment a snippet of SDK code is actually copied in, that notice has to travel with it.
 
