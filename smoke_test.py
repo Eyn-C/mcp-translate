@@ -704,6 +704,41 @@ def main():
     assert j47b["job_id"] == "命名-测试-2", j47b["job_id"]
     print("PASS R47 identity is the title:", j47["job_id"], "->", j47b["job_id"])
 
+    # R48: several patch_chunk calls in one turn must all land. Parallel writers
+    # used to share one ".json.tmp" and die with PermissionError, which surfaced
+    # in Cherry Studio as "Error executing tool patch_chunk".
+    import threading
+    home48 = tempfile.mkdtemp(prefix="r48-", dir=TMP)
+    os.environ["MCP_TRANSLATE_HOME"] = home48
+    sys.path.insert(0, str(HOME))
+    import importlib
+    srv = importlib.import_module("server")
+    src48 = "\n\n".join(f"Paragraph {i} source text, long enough to look real." for i in range(6))
+    j48 = srv.open_job("并发补丁", source_text=src48, target_lang="zh-CN", chunk_chars=2000)
+    jid48 = j48["job_id"]
+    t48 = srv.pull_chunk(jid48)
+    first48 = "\n\n".join(f"第{i}段初稿。" for i in range(6))
+    d48 = srv.deliver(ticket=t48["ticket"], text=first48)
+    assert d48.get("ok"), d48
+    errs48 = []
+
+    def _patch(i):
+        try:
+            r = srv.patch_chunk(jid48, 0, i, f"第{i}段改过了。")
+            if not r.get("ok"):
+                errs48.append(r)
+        except Exception as exc:  # noqa: BLE001 - the whole point is "never raises"
+            errs48.append(repr(exc))
+
+    threads = [threading.Thread(target=_patch, args=(i,)) for i in range(6)]
+    [t.start() for t in threads]
+    [t.join() for t in threads]
+    final48 = srv._read(jid48)["translations"]["0"]["text"]
+    landed = [i for i in range(6) if f"第{i}段改过了。" in final48]
+    assert not errs48, errs48
+    assert landed == list(range(6)), landed
+    print("PASS R48 six concurrent patches all landed:", len(landed))
+
     proc.terminate()
 
     print("SMOKE PASS")

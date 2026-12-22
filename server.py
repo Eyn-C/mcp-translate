@@ -25,10 +25,12 @@ State: one JSON file per job under MCP_TRANSLATE_HOME
 """
 from __future__ import annotations
 
+import functools
 import hashlib
 import json
 import os
 import re
+import threading
 import time
 import unicodedata
 from pathlib import Path
@@ -127,12 +129,52 @@ def _write(job: dict) -> None:
     job["updated_at"] = time.strftime("%Y-%m-%dT%H:%M:%S")
     job["done"] = _cursor(job) is None
     p = _job_path(job["id"])
-    tmp = p.with_suffix(".json.tmp")
-    with open(tmp, "w", encoding="utf-8") as f:
-        f.write(json.dumps(job, ensure_ascii=False, indent=1))
-        f.flush()
-        os.fsync(f.fileno())     # a power cut must not leave a half-written job
-    os.replace(tmp, p)
+    last: Exception | None = None
+    for attempt in range(8):
+        # unique temp name per process/thread/attempt: two concurrent writers
+        # must never share a temp file (that was the "Error executing tool
+        # patch_chunk" burst when the model sent several patches at once)
+        tmp = p.with_name(f".{p.name}.{os.getpid()}.{threading.get_ident()}.{attempt}.tmp")
+        try:
+            with open(tmp, "w", encoding="utf-8") as f:
+                f.write(json.dumps(job, ensure_ascii=False, indent=1))
+                f.flush()
+                os.fsync(f.fileno())  # a power cut must not leave a half-written job
+            os.replace(tmp, p)       # atomic swap; readers never see a partial file
+            return
+        except OSError as exc:        # antivirus / indexer may hold the target briefly
+            last = exc
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+            time.sleep(0.05 * (attempt + 1))
+    raise last  # type: ignore[misc]
+
+
+# One lock per job so read-modify-write sequences stay atomic even when the
+# client fires several tool calls in one turn.
+_LOCKS: dict[str, threading.RLock] = {}
+_LOCKS_GUARD = threading.Lock()
+
+
+def _lock_for(key: str) -> threading.RLock:
+    with _LOCKS_GUARD:
+        return _LOCKS.setdefault(key or "__global__", threading.RLock())
+
+
+def _serialized(arg: str | None = "job_id"):
+    """Serialize a tool body on a per-job lock. `arg` names the keyword that
+    carries the job key; tools addressed by ticket or title use the global lock."""
+    def deco(fn):
+        @functools.wraps(fn)
+        def wrapper(*a, **kw):
+            key = kw.get(arg) if arg else None
+            with _lock_for(str(key or "")):
+                return fn(*a, **kw)
+        return wrapper
+    return deco
+
 
 
 # ---------------------------------------------------------------- chunking
@@ -646,6 +688,7 @@ def _recent_source_files(limit: int = 8) -> list[dict]:
 
 
 @mcp.tool()
+@_serialized(None)
 def open_job(title: str, source_text: str = "", source_path: str = "",
              target_lang: str = "zh-CN", style_guide: str = "",
              glossary: dict | None = None, chunk_chars: int = 4000,
@@ -775,6 +818,7 @@ def next_chunk(job_id: str) -> dict:
 
 
 @mcp.tool()
+@_serialized("job_id")
 def submit_translation(job_id: str, chunk_index: int = -1, text: str = "",
                        chunk_sha: str = "", frame: dict | None = None) -> dict:
     """Submit one translation frame. `chunk_index=-1` means "the pending chunk".
@@ -848,6 +892,7 @@ def submit_translation(job_id: str, chunk_index: int = -1, text: str = "",
 
 
 @mcp.tool()
+@_serialized("job_id")
 def submit_frames(job_id: str, frames: list) -> dict:
     """Submit several translation frames in one call; out-of-order is fine.
     Each frame is {seq, text, source_sha, prev_source_sha} (the `frame` object
@@ -938,6 +983,7 @@ def next_chunks(job_id: str, count: int = 3) -> dict:
 
 
 @mcp.tool()
+@_serialized("job_id")
 def patch_chunk(job_id: str, seq: int, para_index: int, text: str) -> dict:
     """Replace one paragraph of an already submitted chunk (e.g. a leftover
     English word) instead of regenerating the whole chunk. Paragraph count stays
@@ -1064,6 +1110,7 @@ def _compact(nums: list[int], limit: int = 4) -> str:
 
 
 @mcp.tool()
+@_serialized("job_id")
 def export_job(job_id: str, out_path: str = "", fmt: str = "md") -> dict:
     """Concatenate submitted translations in chunk order and write to disk.
     Chunks still at error level are exported too but reported in `flagged`."""
@@ -1303,6 +1350,7 @@ def _next_prompt(job: dict) -> dict:
 
 
 @mcp.tool()
+@_serialized("job_id")
 def pull_chunk(job_id: str = "") -> dict:
     """Loop step 1. The server picks the chunk, you translate it.
 
@@ -1386,6 +1434,7 @@ def pull_chunk(job_id: str = "") -> dict:
 
 
 @mcp.tool()
+@_serialized(None)
 def use_job(key: str = "") -> dict:
     """Point this machine at one job (by title or id) so a later pull_chunk() with
     no arguments continues that book. With `key` empty, just report which job is
@@ -1406,6 +1455,7 @@ def use_job(key: str = "") -> dict:
 
 
 @mcp.tool()
+@_serialized("job_id")
 def deliver(job_id: str = "", ticket: str = "", text: str = "") -> dict:
     """Loop step 2. Hand back the translation of the ticketed chunk.
 
@@ -1485,6 +1535,7 @@ def deliver(job_id: str = "", ticket: str = "", text: str = "") -> dict:
 
 
 @mcp.tool()
+@_serialized("job_id")
 def retry_deferred(job_id: str = "", seqs: list | None = None) -> dict:
     """Put deferred chunks (failed MAX_ATTEMPTS times, queue had moved on) back in
     the queue — the repair tool after an interruption. `seqs` omitted means all.
@@ -1529,6 +1580,7 @@ def retry_deferred(job_id: str = "", seqs: list | None = None) -> dict:
 
 
 @mcp.tool()
+@_serialized("job_id")
 def add_glossary(job_id: str, pairs: dict) -> dict:
     """Add or override glossary terms (source -> target)."""
     job, err = _job(job_id)
