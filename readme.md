@@ -163,7 +163,7 @@ Consistency is supposed to be a hard constraint enforced by a glossary. Hand tha
 ## Development
 
 ```bash
-python smoke_test.py   # end to end: stdio handshake + main flow + 58 regressions (R1-R58)
+python smoke_test.py   # end to end: stdio handshake + main flow + 59 regressions (R1-R59)
 ```
 
 Files: `server.py` (the MCP server), `smoke_test.py`, `pyproject.toml`, `LICENSE`, `readme-zh.md` (Chinese).

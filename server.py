@@ -657,6 +657,25 @@ def _term_rendered(trans: str, term: str, tgt: str) -> bool:
     return False
 
 
+def _log_attempt(prev: dict, level: str, findings: list[dict],
+                 secs: float | None, keep: int = 8) -> list[dict]:
+    """One line per delivery, kept on the chunk.
+
+    `findings` only ever holds the *latest* attempt, so without this a finished
+    book cannot answer "why did this chunk need three tries" — the whole audit
+    trail was being overwritten by the successful retry. Kinds only: the texts
+    are already stored elsewhere and would double the file size.
+    """
+    log = list(prev.get("attempt_log") or [])
+    entry = {"at": time.strftime("%Y-%m-%dT%H:%M:%S"), "level": level,
+             "kinds": [f.get("kind") for f in findings
+                       if f.get("level") in ("error", "warn")]}
+    if secs is not None:
+        entry["secs"] = secs
+    log.append(entry)
+    return log[-keep:]
+
+
 def _cursor(job: dict) -> int | None:
     """Next chunk to work on, in index order: an untranslated chunk, or one
     still at error level (so failures are retried before moving on). A chunk
@@ -1128,6 +1147,7 @@ def submit_translation(job_id: str, chunk_index: int = -1, text: str = "",
         "text_sha": _sha(text),
         "frame": frame or _frame(job, chunk_index),
         "at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+        "attempt_log": _log_attempt(prev, level, findings, None),
     }
     _write(job)
     nxt = _cursor(job)
@@ -1288,11 +1308,24 @@ def job_status(job_id: str) -> dict:
     integ = _integrity(job)
     unverified = [i for i in submitted if job["translations"][str(i)].get("verified") is False]
     missing = [i for i in range(total) if str(i) not in job["translations"]]
+    retried = [{"chunk": i, "attempts": job["translations"][str(i)].get("attempts", 1),
+                "kinds": sorted({k for a in job["translations"][str(i)].get("attempt_log") or []
+                                 for k in a.get("kinds") or []})}
+               for i in submitted if job["translations"][str(i)].get("attempts", 1) > 1]
+    secs = [a["secs"] for i in submitted
+            for a in (job["translations"][str(i)].get("attempt_log") or [])
+            if isinstance(a.get("secs"), (int, float))]
+    secs.sort()
     return {"ok": True, "title": job["title"], "done": len(submitted), "total": total,
             "missing": missing,
             "holes": _compact(missing + _deferred(job)),
             "qc_flagged": flagged, "deferred": _deferred(job),
             "unverified_chunks": unverified,
+            "retried_chunks": retried,
+            "timing": {"measured": len(secs),
+                       "median_seconds": secs[len(secs) // 2] if secs else None,
+                       "max_seconds": secs[-1] if secs else None,
+                       "total_seconds": round(sum(secs), 1)},
             "integrity": integ,
             "next_index": cursor, "finished": cursor is None,
             "clean": cursor is None and not flagged and integ["ok"],
@@ -1815,12 +1848,15 @@ def deliver(job_id: str = "", ticket: str = "", text: str = "") -> dict:
         dup.update(_next_prompt(job))
         return dup
     attempts = int(prev.get("attempts", 0)) + 1
+    pull = (job.get("pulls") or {}).get(str(seq)) or {}
+    secs = round(time.time() - pull["ts"], 1) if pull.get("ts") else None
     job["since_pause"] = int(job.get("since_pause", 0)) + 1
     job["translations"][str(seq)] = {
         "text": norm, "status": level, "findings": findings, "attempts": attempts,
         "verified": True, "chunk_sha": _sha(chunk["source"]), "text_sha": _sha(norm),
         "frame": _frame(job, seq),
         "at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+        "attempt_log": _log_attempt(prev, level, findings, secs),
     }
     _write(job)
 

@@ -913,6 +913,29 @@ def main():
     assert "meanwhile" in cons58["stray_latin"][0]["words"], cons58
     print("PASS R58 leftover latin is a warning:", cons58["stray_latin"][0]["words"])
 
+    # R59: every delivery leaves a line behind, so a finished job can still say
+    # why a chunk needed three tries — `findings` keeps only the last attempt
+    j59 = tool("open_job", {"title": "attempt-log",
+                            "source_text": "They stopped at the hardware store for a new engine "
+                                           "and the clerk waved them through without a word.",
+                            "chunk_chars": 4000, "glossary": {"hardware": "五金"}})
+    p59 = tool("pull_chunk", {"job_id": j59["job_id"]})
+    bad59 = tool("deliver", {"ticket": p59["ticket"], "text": "他们停下了。"})   # 五金 missing
+    assert bad59.get("accepted") is False, bad59
+    p59b = tool("pull_chunk", {"job_id": j59["job_id"]})
+    ok59 = tool("deliver", {"ticket": p59b["ticket"],
+                            "text": "他们在五金店停下来，买了一台新的发动机。"})
+    assert ok59.get("accepted") is True and ok59.get("findings") in (None, []), ok59
+    st59 = tool("job_status", {"job_id": j59["job_id"]})
+    assert st59["retried_chunks"][0]["attempts"] == 2, st59["retried_chunks"]
+    assert "glossary_miss" in st59["retried_chunks"][0]["kinds"], st59["retried_chunks"]
+    assert st59["timing"]["measured"] >= 1, st59["timing"]
+    log59 = json.loads((Path(TMP) / "state" / "jobs" / f"{j59['job_id']}.json").read_text(encoding="utf-8"))
+    entries = log59["translations"]["0"]["attempt_log"]
+    assert [a["level"] for a in entries] == ["error", "ok"], entries
+    assert "glossary_miss" in entries[0]["kinds"], entries
+    print("PASS R59 attempt log survives a successful retry:", entries)
+
     proc.terminate()
 
     print("SMOKE PASS")
