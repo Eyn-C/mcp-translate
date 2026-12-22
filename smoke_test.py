@@ -870,6 +870,31 @@ def main():
     assert p55b.get("ticket") and p55b["progress"] == "2/3", p55b
     print("PASS R55 pause_every ends the turn:", d55b["progress"])
 
+    # R56: the cross-chunk audit must not call a possessive drift when the base
+    # name is used — the same allowance per-chunk QC makes, otherwise every
+    # chunk that drops 的 gets reported and a real miss hides in the noise
+    cons56 = tool("check_consistency", {"job_id": j54["job_id"]})
+    assert cons56.get("clean") is True, cons56
+    print("PASS R56 possessive term is not reported as drift")
+
+    # R57: a name rendered correctly once and wrongly everywhere else passes
+    # per-chunk QC (the rendering *is* present) but must show up as thin
+    # coverage — that is how 亚伦/阿伦 alternation shipped inside one chunk
+    src57 = "\n\n".join([
+        "Arron walked to the shed. Arron opened the door and Arron looked inside.",
+        "Arron said nothing. Then Arron closed it again and Arron went back."])
+    j57 = tool("open_job", {"title": "thin-coverage", "source_text": src57,
+                            "chunk_chars": 4000, "glossary": {"Arron": "亚伦"}})
+    p57 = tool("pull_chunk", {"job_id": j57["job_id"]})
+    d57 = tool("deliver", {"ticket": p57["ticket"],
+                           "text": "亚伦走到棚屋。阿伦开了门，阿伦往里看了看。\n\n"
+                                   "阿伦什么也没说。然后阿伦又把它关上，阿伦走了回去。"})
+    assert d57.get("status") == "ok", d57            # QC alone lets it pass
+    cons57 = tool("check_consistency", {"job_id": j57["job_id"]})
+    assert cons57["weak_chunks"] == [0], cons57
+    assert cons57["weak_coverage"][0]["source_mentions"] == 6, cons57
+    print("PASS R57 thin name coverage is reported:", cons57["weak_coverage"][0])
+
     proc.terminate()
 
     print("SMOKE PASS")

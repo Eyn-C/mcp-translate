@@ -685,7 +685,7 @@ def _consistency(job: dict, limit: int = 20) -> dict:
             continue
         pending.update(i for i in hits if str(i) not in trans)
         bad = [i for i in hits if str(i) in trans
-               and not _contains_term(trans[str(i)]["text"], str(tgt))]
+               and not _term_rendered(trans[str(i)]["text"], term, str(tgt))]
         if not bad:
             continue
         stamp = added.get(term, "")
@@ -695,12 +695,45 @@ def _consistency(job: dict, limit: int = 20) -> dict:
             "submitted_before_term_existed": [i for i in bad
                                               if stamp and trans[str(i)].get("at", "") <= stamp],
         })
+    weak = _weak_coverage(job)
     return {"terms_checked": len(glossary),
             "drift": drift[:limit],
             "drift_terms": len(drift),
             "drift_chunks": sorted({i for d in drift for i in d["chunks"]}),
+            "weak_coverage": weak[:limit],
+            "weak_chunks": sorted({w["chunk"] for w in weak}),
             "pending_chunks": sorted(pending),
             "clean": not drift}
+
+
+def _weak_coverage(job: dict, min_mentions: int = 3,
+                   floor: float = 0.5) -> list[dict]:
+    """A term present in the source but rendered far fewer times than it occurs.
+
+    Per-chunk QC only asks "does the agreed rendering appear anywhere in this
+    chunk", so a block that renders a name correctly once and wrongly eight
+    times still passes — we shipped one that alternated 亚伦 / 阿伦 that way.
+    Counting mentions cannot prove the wrong ones, but a ratio below the floor
+    is a strong enough smell to report. Advisory only: it never gates a chunk.
+    """
+    out: list[dict] = []
+    for term, tgt in (job.get("glossary") or {}).items():
+        base = _base_rendering(str(tgt)) if _is_possessive(term) else ""
+        for i, chunk in enumerate(job["chunks"]):
+            rec = job["translations"].get(str(i))
+            if not rec:
+                continue
+            mentions = len(re.findall(re.escape(term), chunk["source"], re.I))
+            if mentions < min_mentions:
+                continue
+            rendered = rec["text"].count(str(tgt))
+            if base:
+                rendered += rec["text"].count(base)
+            if rendered >= mentions * floor:
+                continue
+            out.append({"chunk": i, "term": term, "expected": str(tgt),
+                        "source_mentions": mentions, "rendered": rendered})
+    return out
 
 
 def _frame(job: dict, idx: int) -> dict:
@@ -1256,10 +1289,15 @@ def check_consistency(job_id: str) -> dict:
     out = {"ok": True, "job_id": job_id, "title": job["title"],
            "terms_checked": cons["terms_checked"], "drift": cons["drift"],
            "drift_chunks": cons["drift_chunks"],
+           "weak_coverage": cons["weak_coverage"],
+           "weak_chunks": cons["weak_chunks"],
            "pending_chunks": cons["pending_chunks"], "clean": cons["clean"]}
     if not cons["clean"]:
         out["hint"] = ("resubmit the drifting chunks with the agreed rendering; "
                        "check_consistency is read-only and never rewrites text")
+    if cons["weak_coverage"]:
+        out["weak_hint"] = ("these chunks mention the term often but render it "
+                            "rarely — read them before trusting the export")
     return out
 
 
@@ -1316,6 +1354,7 @@ def _export(job: dict, out_path: str = "", fmt: str = "md") -> dict:
                (f"; payload/chain errors {_compact(integ['payload_checksum_mismatch'] + integ['chain_broken'])}"
                 if not integ["ok"] else "") + \
                (f"; glossary drift in chunks {_compact(cons['drift_chunks'])}" if not cons["clean"] else "") + \
+               (f"; thin name coverage in chunks {_compact(cons['weak_chunks'])}" if cons["weak_coverage"] else "") + \
                "\n\n" + body
     out = Path(out_path) if out_path else EXPORTS_DIR / f"{job['id']}-export.{fmt}"
     out.parent.mkdir(parents=True, exist_ok=True)
