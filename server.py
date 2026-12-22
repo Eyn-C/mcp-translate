@@ -1402,8 +1402,8 @@ def _export(job: dict, out_path: str = "", fmt: str = "md") -> dict:
                (f"; payload/chain errors {_compact(integ['payload_checksum_mismatch'] + integ['chain_broken'])}"
                 if not integ["ok"] else "") + \
                (f"; glossary drift in chunks {_compact(cons['drift_chunks'])}" if not cons["clean"] else "") + \
-               (f"; thin name coverage in chunks {_compact(cons['weak_chunks'])}" if cons["weak_coverage"] else "") + \
-               (f"; untranslated latin in chunks {_compact(cons['stray_chunks'])}" if cons["stray_chunks"] else "") + \
+               (f"; thin name coverage in {len(cons['weak_chunks'])} chunks" if cons["weak_coverage"] else "") + \
+               (f"; untranslated latin in {len(cons['stray_chunks'])} chunks" if cons["stray_chunks"] else "") + \
                "\n\n" + body
     out = Path(out_path) if out_path else EXPORTS_DIR / f"{job['id']}-export.{fmt}"
     out.parent.mkdir(parents=True, exist_ok=True)
