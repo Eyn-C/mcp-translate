@@ -1398,6 +1398,54 @@ def main():
         assert tail86 == "" or tail86[0] == "\n", (one, msg86)
     print("PASS R86 export receipt carries both full paths")
 
+    # R87: the agreed rendering only ever appears inside a longer name that no
+    # source name accounts for. 珍妮特 contains 珍妮, so a substring test says the
+    # term was used while the book has quietly renamed her. The chunk still
+    # passes — it is a judgement about a fictional name, not a syntax error — and
+    # the audit has to say what it sees.
+    src87 = ("Jenny stepped out of the tent in her jeans. Later Jenny called the "
+             "children in for supper, and Jenny never said another word about it.")
+    j87 = tool("open_job", {"title": "renamed", "source_text": src87,
+                            "chunk_chars": 4000, "glossary": {"Jenny": "珍妮"}})
+    p87 = tool("pull_chunk", {"job_id": j87["job_id"]})
+    d87 = tool("deliver", {"ticket": p87["ticket"],
+                           "text": "珍妮特穿着牛仔裤走出帐篷。后来珍妮特把孩子们"
+                                   "叫进来吃晚饭，而珍妮特再没提过一个字。"})
+    assert d87.get("accepted") is True, d87
+    assert not [f for f in (d87.get("findings") or [])
+                if f.get("kind") == "term_swapped"], d87
+    cons87 = tool("check_consistency", {"job_id": j87["job_id"]})
+    assert cons87.get("swapped") == [{"term": "Jenny", "expected": "珍妮",
+                                      "found": "珍妮特", "mentions": 3,
+                                      "chunks": [0]}], cons87
+    print("PASS R87 a rendering that only lives inside a longer name is reported")
+
+    # R88: ordinary prose must never be reported. "the Ram truck" is 公羊车,
+    # "little Winters" is 小温特斯, and 米娜说 is Mira speaking — none of them is
+    # a rename, and none of them may end up in the audit.
+    src88 = ("Vela said yes. Vela said no. The Dorn rolled up the hill. "
+             "The Dorn stopped. Pell waved from the porch.")
+    j88 = tool("open_job", {"title": "ordinary-prose", "source_text": src88,
+                            "chunk_chars": 4000,
+                            "glossary": {"Vela": "薇拉", "Dorn": "多恩",
+                                         "Pell": "佩尔"}})
+    p88 = tool("pull_chunk", {"job_id": j88["job_id"]})
+    d88 = tool("deliver", {"ticket": p88["ticket"],
+                           "text": "薇拉说行。薇拉说不行。多恩车开上山坡。"
+                                   "多恩车停下了。小佩尔在门廊上挥了挥手。"})
+    assert d88.get("accepted") is True, d88
+    cons88 = tool("check_consistency", {"job_id": j88["job_id"]})
+    assert cons88.get("swapped") == [], cons88
+
+    print("PASS R88 a name plus a verb and a name plus a category word are not "
+          "reported as renamed")
+
+    # R89: a book full of 珍妮特 must not export with a clean header
+    e90 = tool("export_job", {"job_id": j87["job_id"]})
+    head90 = Path(e90["path"]).read_text(encoding="utf-8")[:400]
+    assert "never used bare" in head90, head90
+    print("PASS R89 the export header counts a term that never appears bare")
+
     # R84: paths follow the platform, not the machine that happened to build it —
     # state under XDG / Application Support / LOCALAPPDATA, deliverables under the
     # documents folder each desktop actually uses (localized on Linux)

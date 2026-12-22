@@ -1184,6 +1184,52 @@ def _term_rendered(trans: str, term: str, tgt: str, others=None) -> bool:
     return False
 
 
+# Characters that turn "a name plus the next word" into an ordinary phrase
+# instead of a longer name: 米娜说 is Mira speaking, not a person called 米娜说.
+_NAME_GLUE = frozenset("说问道喊叫答想让看走来去到在把被给跟和与还就这那的了着过是不没也都又而但")
+# Category words that attach to a name without renaming it: the Ram *truck* is
+# 公羊车, and a ranger station is 护林站; neither is a new proper noun.
+_NAME_CATEGORY = frozenset("车卡船站队号家桥厂店村镇县州城楼宅院室门窗")
+
+
+def _never_bare(src: str, trans: str, term: str, tgt: str,
+                renderings) -> tuple[str, int] | None:
+    """The agreed rendering never appears on its own in this chunk: every
+    occurrence is the first half of a longer string that answers to nothing in
+    the source.
+
+    A glossary entry is a decision about the book, so a chunk has to *use* the
+    decision, not merely contain its characters. Jenny rendered as 珍妮特 in
+    every paragraph passes a substring test and still renames her — and the
+    dictionary cannot rule on it, because 珍妮特 is not an entry; that is the one
+    direction "the dictionary is the tokenizer" cannot see. So read the text: a
+    longer run that swallows every occurrence, is not a name the dictionary
+    already knows, and matches nothing in the source, is a different name.
+
+    Reported as a fact, never as a verdict: 公羊车 and 小温特斯 are ordinary
+    Chinese for "the Ram truck" and "little Winters", and a checker that cannot
+    tell those from 珍妮特 should say what it sees and let the reader judge."""
+    if not tgt or len(tgt) < 2 or _LATIN_WORD.search(tgt):
+        return None
+    hits = [m.start() for m in re.finditer(re.escape(tgt), trans)]
+    if not hits:
+        return None
+    counts, _first = _cjk_counts(trans, min_len=len(tgt) + 1, max_len=len(tgt) + 2)
+    hosts = {h: n for h, n in counts.items()
+             if n >= 2 and h.startswith(tgt) and h not in renderings
+             and not any(h in r for r in renderings)
+             and not any(ch in _NAME_GLUE or ch in _NAME_CATEGORY
+                         for ch in h[len(tgt):])
+             and not _count_term(src, h)}
+    if not hosts:
+        return None
+    spans = _protected_spans(trans, hosts)
+    if not all(any(a <= i and i + len(tgt) <= b for a, b in spans) for i in hits):
+        return None
+    host, n = max(hosts.items(), key=lambda kv: (kv[1], len(kv[0])))
+    return host, n
+
+
 def _nested_only(src: str, term: str, glossary: dict) -> bool:
     """Every occurrence of `term` sits inside a longer glossary term that also
     occurs here — `Ram` inside `Ram 1500`. The longer entry carries the meaning,
@@ -1368,6 +1414,7 @@ def _consistency(job: dict, limit: int = 20) -> dict:
     renderings = {str(v) for v in glossary.values()}
     trans = job["translations"]
     drift: list[dict] = []
+    never: dict[tuple[str, str], dict] = {}
     pending: set[int] = set()
     for term, tgt in glossary.items():
         hits = [i for i in range(total) if _contains_term(sources[i], term)]
@@ -1379,6 +1426,19 @@ def _consistency(job: dict, limit: int = 20) -> dict:
         bad = [i for i in hits if str(i) in trans
                and not _term_rendered(trans[str(i)]["text"], term, str(tgt),
                                       renderings)]
+        for i in hits:
+            rec = trans.get(str(i))
+            if not rec:
+                continue
+            got = _never_bare(job["chunks"][i]["source"], rec["text"],
+                              term, str(tgt), renderings)
+            if got:
+                host, n = got
+                ent = never.setdefault((term, host),
+                                       {"term": term, "expected": str(tgt),
+                                        "found": host, "mentions": 0, "chunks": []})
+                ent["mentions"] += n
+                ent["chunks"].append(i)
         if not bad:
             continue
         stamp = added.get(term, "")
@@ -1394,6 +1454,8 @@ def _consistency(job: dict, limit: int = 20) -> dict:
             "drift": drift[:limit],
             "drift_terms": len(drift),
             "drift_chunks": sorted({i for d in drift for i in d["chunks"]}),
+            "swapped": sorted(never.values(), key=lambda d: -d["mentions"])[:limit],
+            "swapped_chunks": sorted({i for v in never.values() for i in v["chunks"]}),
             "weak_coverage": weak[:limit],
             "weak_chunks": sorted({w["chunk"] for w in weak}),
             "stray_latin": stray[:limit],
@@ -2083,6 +2145,7 @@ def job_status(job_id: str) -> dict:
             "clean": cursor is None and not missing and not flagged and integ["ok"],
             "consistency": {"clean": cons["clean"], "drift_terms": cons["drift_terms"],
                             "drift_chunks": cons["drift_chunks"],
+                            "swapped_chunks": cons["swapped_chunks"],
                             "pending_chunks": cons["pending_chunks"]}}
 
 
@@ -2120,6 +2183,7 @@ def check_consistency(job_id: str) -> dict:
     out = {"ok": True, "job_id": job_id, "title": job["title"],
            "terms_checked": cons["terms_checked"], "drift": cons["drift"],
            "drift_chunks": cons["drift_chunks"],
+           "swapped": cons["swapped"], "swapped_chunks": cons["swapped_chunks"],
            "weak_coverage": cons["weak_coverage"],
            "weak_chunks": cons["weak_chunks"],
            "stray_latin": cons["stray_latin"],
@@ -2131,6 +2195,11 @@ def check_consistency(job_id: str) -> dict:
     if cons["weak_coverage"]:
         out["weak_hint"] = ("these chunks mention the term often but render it "
                             "rarely — read them before trusting the export")
+    if cons["swapped"]:
+        out["swapped_hint"] = ("the agreed rendering never appears on its own in "
+                               "these chunks; the text uses a longer name instead — "
+                               "read it, and add that name as its own term if the "
+                               "book really means to rename the character")
     return out
 
 
@@ -2197,6 +2266,7 @@ def _export(job: dict, out_path: str = "", fmt: str = "md") -> dict:
                (f"; payload/chain errors {_compact(integ['payload_checksum_mismatch'] + integ['chain_broken'])}"
                 if not integ["ok"] else "") + \
                (f"; glossary drift in chunks {_compact(cons['drift_chunks'])}" if not cons["clean"] else "") + \
+               (f"; a term never used bare in {len(cons['swapped_chunks'])} chunks" if cons["swapped_chunks"] else "") + \
                (f"; thin name coverage in {len(cons['weak_chunks'])} chunks" if cons["weak_coverage"] else "") + \
                (f"; untranslated latin in {len(cons['stray_chunks'])} chunks" if cons["stray_chunks"] else "") + \
                (f"; {repaired_total} term repairs applied server-side" if repaired_total else "") + \
