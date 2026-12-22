@@ -972,13 +972,16 @@ def _qc(src_paras: list[str], trans: str, glossary: dict, target_lang: str,
         # point at the paragraphs that need the term so a chat client can repair
         # one paragraph with patch_chunk instead of regenerating the whole chunk
         where = [i for i, p in enumerate(src_paras) if _contains_term(p, term)]
+        inside = _covering(trans, str(tgt), renderings)
         findings.append({
             # a rendering the server guessed once is a hint, not a contract: it
             # only becomes blocking after a second chunk confirms it
             "level": "warn" if term in soft else "error", "kind": "glossary_miss",
             **({"soft": True} if term in soft else {}),
-            "detail": f"term {term!r} appears in source but {tgt!r} missing from translation",
+            "detail": f"term {term!r} appears in source but {tgt!r} missing from translation"
+                      + (f" (only inside {'/'.join(inside)})" if inside else ""),
             "term": term, "expected": str(tgt), "para_index": where,
+            **({"covered_by": inside} if inside else {}),
             "repair": "patch_chunk(seq, para_index, text) on the paragraphs above",
         })
     src_nws = len(_SPACE.sub("", src_joined))
@@ -1062,6 +1065,13 @@ def _covered(trans: str, tgt: str, longer) -> int:
     if not spans:
         return 0
     return sum(1 for i in hits if any(a <= i and i + len(tgt) <= b for a, b in spans))
+
+
+def _covering(trans: str, tgt: str, longer) -> list[str]:
+    """The longer dictionary renderings that occur here and contain `tgt` — 米娜
+    丽 when the chunk talks about her instead of 米娜."""
+    return sorted(o for o in (longer or ())
+                  if o and o != tgt and len(o) > len(tgt) and tgt in o and o in trans)
 
 
 def _term_rendered(trans: str, term: str, tgt: str, others=None) -> bool:
