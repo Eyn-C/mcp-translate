@@ -791,6 +791,25 @@ def main():
     p51b = tool("pull_chunk", {"job_id": full51["job_id"]})
     print("PASS R51 lean payload drops transcript:", sorted(p51), "| full keeps:", sorted(t51))
 
+    # R52: the server carries the dictionary and serves only the slice a chunk
+    # needs, flags names that have no rendering yet, and answers lookups
+    src52 = ("When Arron reached the gate, Arron found Boris waiting there. "
+             "Boris said nothing; Arron nodded once, and Boris walked ahead. "
+             "Later Arron wrote it down, and Boris signed the page.")
+    j52 = tool("open_job", {"title": "dict-carry", "source_text": src52,
+                            "chunk_chars": 4000,
+                            "glossary": {"Arron": "亚伦"}})
+    p52 = tool("pull_chunk", {"job_id": j52["job_id"]})
+    assert p52["glossary"] == {"Arron": "亚伦"} and p52["glossary_total"] == 1, p52.get("glossary")
+    assert [n["name"] for n in p52.get("new_names", [])] == ["Boris"], p52.get("new_names")
+    added52 = tool("add_glossary", {"job_id": j52["job_id"], "pairs": {"Boris": "鲍里斯"}})
+    assert added52["ok"] and added52["glossary_size"] == 2, added52
+    look52 = tool("glossary_lookup", {"job_id": j52["job_id"], "text": "Boris left."})
+    assert look52["matched"] == {"Boris": "鲍里斯"}, look52
+    p52b = tool("pull_chunk", {"job_id": j52["job_id"]})
+    assert p52b["glossary"] == {"Arron": "亚伦", "Boris": "鲍里斯"}, p52b["glossary"]
+    print("PASS R52 dictionary carried server-side:", sorted(p52b["glossary"]))
+
     proc.terminate()
 
     print("SMOKE PASS")

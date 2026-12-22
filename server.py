@@ -376,6 +376,37 @@ def _name_candidates(chunks: list[dict], glossary: dict | None = None,
     return out[:limit]
 
 
+# ---------------------------------------------------------------- glossary view
+
+def _glossary_hits(job: dict, text: str) -> dict:
+    """Only the terms that actually occur in this text. A book-long glossary is
+    carried by the server; the model gets the slice it needs for the chunk in
+    hand, and can ask for more with glossary_lookup()."""
+    low = (text or "").lower()
+    return {k: v for k, v in (job.get("glossary") or {}).items()
+            if str(k).lower() in low}
+
+
+def _glossary_view(job: dict, text: str) -> dict:
+    hits = _glossary_hits(job, text)
+    total = len(job.get("glossary") or {})
+    if not total:
+        return {"glossary": {}}
+    view = {"glossary": hits, "glossary_total": total}
+    if len(hits) < total:
+        view["glossary_note"] = (f"本块只涉及 {len(hits)}/{total} 个术语；"
+                                 "其它词用 glossary_lookup(text=...) 查")
+    return view
+
+
+def _new_names(job: dict, idx: int, limit: int = 8) -> list[dict]:
+    """Proper nouns in this chunk that have no agreed rendering yet — the model
+    decides these once, records them, and every later chunk inherits them."""
+    cands = _name_candidates([job["chunks"][idx]], job.get("glossary") or {})
+    return [{"name": c["name"], "count": c["count"]}
+            for c in cands if not c["in_glossary"]][:limit]
+
+
 # ---------------------------------------------------------------- QC checks
 
 _LATIN_WORD = re.compile(r"[A-Za-z0-9]")
@@ -1485,13 +1516,18 @@ def pull_chunk(job_id: str = "") -> dict:
            "job_id": job["id"], "title": job.get("title", ""),
            "source": chunk["source"], "para_count": chunk["para_count"],
            "prev_tail": _tail(job["chunks"][idx - 1]["source"]) if idx else "",
-           "glossary": job["glossary"],
            "progress": f"{done}/{total}", "done": done, "total": total,
            "holes": holes, "last_submit": last_at,
            "retry": rec.get("attempts", 0),
            "findings": rec.get("findings", []),
            "next": f"把 source 译成 {job['target_lang']}，然后 "
                    f"deliver(ticket={_ticket(job, idx)}, text=译文)"}
+    out.update(_glossary_view(job, chunk["source"]))
+    new_names = _new_names(job, idx)
+    if new_names:
+        out["new_names"] = new_names
+        out["new_names_note"] = ("这些专名还没有定译名：定好后 "
+                                 "add_glossary(job_id, {原词: 译名})，之后每块沿用")
     if others:
         out["other_jobs"] = others
         out["other_jobs_note"] = "还有别的未完成 job；要换任务用 use_job(标题或 id)"
@@ -1603,9 +1639,12 @@ def deliver(job_id: str = "", ticket: str = "", text: str = "") -> dict:
     out.update({"ticket": _ticket(job, nxt), "source": job["chunks"][nxt]["source"],
                 "para_count": job["chunks"][nxt]["para_count"],
                 "prev_tail": _tail(job["chunks"][nxt - 1]["source"]) if nxt else "",
-                "glossary": job["glossary"],
                 "next": f"把 source 译成 {job['target_lang']}，然后 "
                         f"deliver(ticket={_ticket(job, nxt)}, text=译文)"})
+    out.update(_glossary_view(job, job["chunks"][nxt]["source"]))
+    new_names = _new_names(job, nxt)
+    if new_names:
+        out["new_names"] = new_names
     if _lean(job):
         out.pop("prev_tail", None)
         passed = len(_submitted(job))
@@ -1711,6 +1750,32 @@ def rechunk(job_id: str, from_seq: int, chunk_chars: int = 10000) -> dict:
             "source_unchanged": True,
             "note": f"tail re-cut at {chunk_chars} chars/chunk; "
                     "translations before from_seq untouched"}
+
+
+@mcp.tool()
+def glossary_lookup(job_id: str = "", text: str = "") -> dict:
+    """Consult the dictionary the server holds. Pass `text` to learn how this
+    text's names must be rendered; pass nothing to dump the whole glossary
+    (first 300 terms). Every chunk is served with the slice it needs, so this is
+    only for the rare name that shows up outside that slice."""
+    if job_id.strip():
+        job, err = _resolve_job(job_id)
+    else:
+        job, err = _current_job(), None
+        if job is None:
+            cands = _unfinished_jobs()
+            job = cands[0] if cands else None
+            if job is None:
+                return {"ok": False, "error": "no unfinished job",
+                        "hint": "open_job(...) 或 use_job(...) 先选一本书"}
+    if err:
+        return err
+    g = job.get("glossary") or {}
+    if text.strip():
+        return {"ok": True, "job_id": job["id"],
+                "matched": _glossary_hits(job, text), "glossary_total": len(g)}
+    return {"ok": True, "job_id": job["id"], "glossary": dict(list(g.items())[:300]),
+            "glossary_total": len(g), "truncated": len(g) > 300}
 
 
 @mcp.tool()

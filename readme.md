@@ -29,6 +29,7 @@ Long-session translation degrades: history dilutes the context, the model imitat
 | `export_job` | Export the result (md/txt), reporting missing chunks, QC-flagged chunks and glossary drift |
 | `rechunk` | Change the chunk size for the **untranslated tail** mid-flight (e.g. 4000→10000): translations before `from_seq` are kept, the source is verified byte-identical, only the split points move |
 | `add_glossary` | Add or override glossary terms mid-job |
+| `glossary_lookup` | Ask the dictionary: with `text` it returns the renderings that text must use; without, the whole table (first 300). Each chunk is served only the terms it contains |
 
 Every tool answers `{"ok": false, "error": "job not found: ..."}` for an unknown job instead of raising.
 
