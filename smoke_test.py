@@ -1193,6 +1193,65 @@ def main():
     assert g75["Arron"] == "亚伦", g75
     print("PASS R75 inherited table skips the donor's shadows:", g75["Arron"])
 
+    # R76: 米娜 inside 米娜莉 is not a mention of 米娜. Chinese has no word
+    # boundaries, so the count of 米娜 here is 4 only because two of them belong
+    # to another character's name — the repair must notice and refuse instead of
+    # shipping 米拉莉
+    j76 = tool("open_job", {"title": "audit-nested-name", "chunk_chars": 4000,
+                            "source_text": "Mira waited at the gate. Mira called the office. "
+                                           "Mira ate alone. Mira left before dawn.",
+                            "glossary": {"Mira": "米拉"}})
+    p76 = tool("pull_chunk", {"job_id": j76["job_id"]})
+    d76 = tool("deliver", {"ticket": p76["ticket"],
+                           "text": "米娜莉看着门口，米娜等着，米娜莉笑了，米娜走了。"})
+    assert d76["accepted"] is False, d76
+    assert "repaired" not in d76, d76
+    saved76 = json.loads((Path(TMP) / "state" / "jobs" / f"{j76['job_id']}.json")
+                         .read_text(encoding="utf-8"))
+    rec76 = saved76["translations"]["0"]
+    assert rec76["status"] == "error" and "repaired" not in rec76, rec76
+    assert "米娜莉" in rec76["text"], rec76     # untouched: no 米拉莉 in the record
+    print("PASS R76 a longer name shields the alias inside it")
+
+    # R77: the inverse — a candidate that merely contains another agreed rendering
+    # is not an alias at all (杰克 for 杰克逊)
+    j77 = tool("open_job", {"title": "audit-contained", "chunk_chars": 4000,
+                            "source_text": "Mina sat down. Mina sighed. Mina left.",
+                            "glossary": {"Mina": "米娜", "Minaj": "米娜莉"}})
+    p77 = tool("pull_chunk", {"job_id": j77["job_id"]})
+    d77 = tool("deliver", {"ticket": p77["ticket"],
+                           "text": "米娜莉坐了下来，米娜莉叹了口气，米娜莉走了。"})
+    assert d77["accepted"] is False, d77
+    assert "repaired" not in d77, d77
+    print("PASS R77 a candidate containing another rendering is never an alias")
+
+    # R78: the whole-token rule must not over-fire — when both 米娜 and 米娜莉 are
+    # genuinely in the text, each satisfies its own name and nothing is flagged
+    j78 = tool("open_job", {"title": "audit-token-ok", "chunk_chars": 4000,
+                            "source_text": "Mina waved. Minaj waved. Mina left. Minaj left.",
+                            "glossary": {"Mina": "米娜", "Minaj": "米娜莉"}})
+    p78 = tool("pull_chunk", {"job_id": j78["job_id"]})
+    d78 = tool("deliver", {"ticket": p78["ticket"],
+                           "text": "米娜挥了挥手，米娜莉挥了挥手，米娜走了，米娜莉走了。"})
+    assert d78["accepted"] is True and d78["status"] == "ok", d78
+    assert not [f for f in (d78.get("findings") or [])
+                if f["kind"] == "glossary_miss"], d78
+    print("PASS R78 both names present, neither flagged")
+
+    # R79: a name that only exists inside a longer agreed rendering is missing —
+    # writing 杰克逊 everywhere must not pass as 杰克
+    j79 = tool("open_job", {"title": "audit-hijack-2", "chunk_chars": 4000,
+                            "source_text": "Mira waved at the gate. Mira left before dawn.",
+                            "glossary": {"Mira": "米拉", "Jackson": "杰克逊"}})
+    p79 = tool("pull_chunk", {"job_id": j79["job_id"]})
+    d79 = tool("deliver", {"ticket": p79["ticket"],
+                           "text": "杰克逊在门口挥了挥手，杰克逊天亮前就走了。"})
+    assert d79["accepted"] is False, d79
+    assert "repaired" not in d79, d79
+    kinds79 = {f["kind"] for f in d79["findings"]}
+    assert "glossary_miss" in kinds79, d79
+    print("PASS R79 a longer name never stands in for a shorter one")
+
     proc.terminate()
 
     print("SMOKE PASS")

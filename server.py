@@ -670,6 +670,52 @@ def _swap_latin(trans: str, term: str, tgt: str) -> tuple[str, int]:
     return "".join(out), n
 
 
+def _protected_spans(trans: str, strings) -> list[tuple[int, int]]:
+    spans: list[tuple[int, int]] = []
+    for text in strings:
+        if not text:
+            continue
+        at = trans.find(text)
+        while at != -1:
+            spans.append((at, at + len(text)))
+            at = trans.find(text, at + 1)
+    return spans
+
+
+def _longer_names(trans: str, alias: str, counts: dict, taken: set[str]) -> list[tuple[int, int]]:
+    """Stretches of text where the alias is part of some *longer* name.
+
+    Chinese has no word boundaries, so 米娜 inside 米娜莉 / 杰克 inside 杰克逊 is
+    indistinguishable by shape alone — but a real longer name repeats. A string
+    that contains the alias, looks like a name and occurs at least twice is its
+    own entity, and occurrences covered by it must not be rewritten."""
+    return _protected_spans(trans, [
+        cand for cand, n in counts.items()
+        if n >= 2 and len(cand) > len(alias) and alias in cand
+        and _name_like(cand) and cand not in taken
+        and not any(v in cand for v in taken)
+    ])
+
+
+def _replace_free(trans: str, alias: str, tgt: str,
+                  mask: list[tuple[int, int]]) -> tuple[str, int]:
+    """Replace only the occurrences of `alias` that stand outside every masked
+    longer name. Returns (text, replaced)."""
+    out, last, n = [], 0, 0
+    for m in re.finditer(re.escape(alias), trans):
+        i = m.start()
+        if any(a <= i and i + len(alias) <= b for a, b in mask):
+            continue                     # part of 米娜莉, not a mention of 米娜
+        out.append(trans[last:i])
+        out.append(tgt)
+        last = m.end()
+        n += 1
+    if not n:
+        return trans, 0
+    out.append(trans[last:])
+    return "".join(out), n
+
+
 def _swap_alias(job: dict, idx: int, trans: str, term: str, tgt: str) -> tuple[str, int, str]:
     """Rewrite the other Chinese spelling this chunk used for the same term.
 
@@ -677,27 +723,44 @@ def _swap_alias(job: dict, idx: int, trans: str, term: str, tgt: str) -> tuple[s
     chunk's own translation is searched for a name-like CJK string that repeats
     exactly as often as the term does in the source — the same evidence the
     learner uses — and only when that candidate is unique.
+
+    Two rules keep it from eating a different character: a candidate may never
+    contain (or be contained in) another agreed rendering — 杰克 must not be
+    taken for 杰克逊 — and only the occurrences that stand outside a longer
+    repeated name are rewritten, so 米娜莉 keeps its own spelling.
     """
     # never touch a string that is already the agreed rendering of some *other*
     # term: that is how 卡尔 would be rewritten to 米拉 by a count coincidence
     taken = {str(v) for k, v in (job.get("glossary") or {}).items() if k != term}
+    counts, _first = _cjk_counts(trans)
     known = (job.get("glossary_aliases") or {}).get(term) or []
     for alias in known:
-        if alias and alias in trans and alias != tgt and alias not in taken:
-            return trans.replace(alias, tgt), trans.count(alias), alias
+        if not alias or alias == tgt or alias not in trans:
+            continue
+        if any(v in alias or alias in v for v in taken):
+            continue
+        new, n = _replace_free(trans, alias, tgt,
+                               _longer_names(trans, alias, counts, taken))
+        if n:
+            return new, n, alias
     src = job["chunks"][idx]["source"]
     want = _count_term(src, term)
     if want < 2:
         return trans, 0, ""
-    counts, _first = _cjk_counts(trans)
     cands = [t for t, c in counts.items()
-             if c == want and _name_like(t) and t != tgt and t not in taken
-             and tgt not in t and t not in tgt]
+             if c == want and _name_like(t) and t != tgt
+             and not any(v in t or t in v for v in taken | {tgt})]
     cands = [t for t in cands if not any(t != o and t in o for o in cands)]
     if len(cands) != 1:
         return trans, 0, ""
     alias = cands[0]
-    return trans.replace(alias, tgt), trans.count(alias), alias
+    mask = _longer_names(trans, alias, counts, taken)
+    new, n = _replace_free(trans, alias, tgt, mask)
+    # if part of the count was borrowed from a longer name, this string is not
+    # the alias: leave the chunk to the model rather than guess
+    if n != want:
+        return trans, 0, ""
+    return new, n, alias
 
 
 def _repair_misses(job: dict, idx: int, trans: str,
@@ -898,12 +961,13 @@ def _qc(src_paras: list[str], trans: str, glossary: dict, target_lang: str,
                           f"{'/'.join(sorted(tgt_scripts))} vs {target_chars} inside "
                           f"(untranslated residue?)",
             })
+    renderings = {str(v) for v in glossary.values()}
     for term, tgt in glossary.items():
         if not _contains_term(src_joined, term):
             continue
         if _nested_only(src_joined, term, glossary):
             continue
-        if _term_rendered(trans, term, str(tgt)):
+        if _term_rendered(trans, term, str(tgt), renderings):
             continue
         # point at the paragraphs that need the term so a chat client can repair
         # one paragraph with patch_chunk instead of regenerating the whole chunk
@@ -982,14 +1046,37 @@ def _base_rendering(tgt: str) -> str:
     return ""
 
 
-def _term_rendered(trans: str, term: str, tgt: str) -> bool:
+def _covered(trans: str, tgt: str, longer) -> int:
+    """How many occurrences of `tgt` sit inside a longer agreed rendering.
+
+    Chinese has no word boundaries, so 米娜 occurs inside 米娜莉 as a substring.
+    The dictionary is the only reliable tokenizer available: when both names are
+    known, occurrences covered by the longer one are not mentions of the shorter
+    one."""
+    hits = [m.start() for m in re.finditer(re.escape(tgt), trans)]
+    if not hits:
+        return 0
+    spans = _protected_spans(trans, [o for o in longer
+                                     if o and o != tgt and len(o) > len(tgt)
+                                     and tgt in o])
+    if not spans:
+        return 0
+    return sum(1 for i in hits if any(a <= i and i + len(tgt) <= b for a, b in spans))
+
+
+def _term_rendered(trans: str, term: str, tgt: str, others=None) -> bool:
     """Is the glossary term rendered? A possessive source term ("Arron's") is
     satisfied by the base name alone: Chinese drops the possessive particle
     whenever the sentence already implies it, and demanding the literal
     "亚伦的" flags correct prose as a miss — which burns a whole 10k-char
     regeneration on every chunk that happens to dodge it."""
     if _contains_term(trans, tgt):
-        return True
+        # whole-token rule: `米娜莉` is not a mention of `米娜`. Only longer
+        # *dictionary* renderings mask, because verbs glued to a name (米娜说)
+        # are ordinary Chinese and must keep counting
+        if not (others and not _LATIN_WORD.search(tgt)
+                and _covered(trans, tgt, others) >= trans.count(tgt)):
+            return True
     if _is_possessive(term):
         base = _base_rendering(tgt)
         return bool(base) and _contains_term(trans, base)
@@ -1078,6 +1165,7 @@ def _consistency(job: dict, limit: int = 20) -> dict:
     glossary = job.get("glossary") or {}
     added = job.get("glossary_added") or {}
     sources = [c["source"].lower() for c in job["chunks"]]
+    renderings = {str(v) for v in glossary.values()}
     trans = job["translations"]
     drift: list[dict] = []
     pending: set[int] = set()
@@ -1089,7 +1177,8 @@ def _consistency(job: dict, limit: int = 20) -> dict:
                 if not _nested_only(job["chunks"][i]["source"], term, glossary)]
         pending.update(i for i in hits if str(i) not in trans)
         bad = [i for i in hits if str(i) in trans
-               and not _term_rendered(trans[str(i)]["text"], term, str(tgt))]
+               and not _term_rendered(trans[str(i)]["text"], term, str(tgt),
+                                      renderings)]
         if not bad:
             continue
         stamp = added.get(term, "")
