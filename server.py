@@ -539,19 +539,24 @@ def _check_frame(job: dict, frame: dict) -> tuple[int | None, dict | None]:
                       "detail": f"frame belongs to job {frame['job_id']}, not {job['id']}"}
     src = job["chunks"][seq]["source"]
     if frame.get("source_sha") and frame["source_sha"] != _sha(src):
+        pending = _cursor(job)
         return None, {"ok": False, "error": "wrong_slot",
                       "detail": f"frame.source_sha does not match chunk {seq}",
                       "expected_source_sha": _sha(src),
                       "expected_source_head": src[:80],
-                      "hint": "call next_chunk again and translate the chunk it returns"}
+                      "pending_frame": _frame(job, pending) if pending is not None else None,
+                      "hint": "call next_chunk again and translate the chunk it returns; "
+                              "resubmit with pending_frame exactly as given"}
     prev = frame.get("prev_source_sha", "")
     if prev:
         expected_prev = _sha(job["chunks"][seq - 1]["source"]) if seq else ""
         if prev != expected_prev:
+            pending = _cursor(job)
             return None, {"ok": False, "error": "broken_chain",
                           "detail": f"frame.prev_source_sha does not chain to chunk {seq - 1}",
                           "expected_prev_source_sha": expected_prev,
-                          "hint": "the frame was built from stale state; fetch the chunk again"}
+                          "pending_frame": _frame(job, pending) if pending is not None else None,
+                          "hint": "the frame was built from stale state; use pending_frame as is"}
     return seq, None
 
 

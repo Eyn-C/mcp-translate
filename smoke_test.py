@@ -463,6 +463,19 @@ def main():
     assert st31["integrity"]["ok"] is False and st31["integrity"]["payload_checksum_mismatch"] == [0], st31
     print("PASS R31 payload checksum mismatch detected:", st31["integrity"]["payload_checksum_mismatch"])
 
+    # R32: a rejected frame hands back the correct pending frame (no extra round trip)
+    j32 = tool("open_job", {"title": "pending-frame", "target_lang": "zh-CN", "chunk_chars": 100,
+                            "source_text": "The lamp above the door flickered twice, then went "
+                                           "out for good.\n\nSomeone in the yard began to run."})
+    c32 = tool("next_chunk", {"job_id": j32["job_id"]})
+    rej32 = raw("submit_translation", {"job_id": j32["job_id"],
+                                       "frame": {**c32["frame"], "source_sha": "abcabcabcabc"},
+                                       "text": "错的块。"})
+    assert rej32["ok"] is False and rej32["error"] == "wrong_slot", rej32
+    assert rej32["pending_frame"]["seq"] == 0, rej32["pending_frame"]
+    assert rej32["pending_frame"]["source_sha"] == c32["frame"]["source_sha"], rej32["pending_frame"]
+    print("PASS R32 rejected frame carries pending_frame:", rej32["pending_frame"]["seq"])
+
     proc.terminate()
     print("SMOKE PASS")
 
