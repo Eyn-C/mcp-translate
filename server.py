@@ -1622,7 +1622,7 @@ def open_job(title: str, source_text: str = "", source_path: str = "",
              auto_export: bool = True, force: bool = False,
              context_mode: str = "lean", pause_every: int = 0) -> dict:
     """Open (or resume) a translation job. Provide source_text OR source_path.
-    Chunks the source at paragraph boundaries server-side (default 4000 chars:
+    Chunks the source at paragraph boundaries server-side (default 10000 chars:
     fewer round trips on a long book). Identity is the SOURCE: if an unfinished
     job already covers exactly this text, that job is resumed no matter what
     title you pass, so guessing a different title cannot fork the work. Pass
