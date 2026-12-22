@@ -213,7 +213,7 @@ deliver(ticket, 译文)         ← 程序清洗 + QC + 决定下一步
 ## 开发
 
 ```bash
-python smoke_test.py   # 端到端：stdio 握手 + 主流程 + 85 条回归（R1–R85）
+python smoke_test.py   # 端到端：stdio 握手 + 主流程 + 86 条回归（R1–R86）
 ```
 
 文件：`server.py`（MCP server）、`smoke_test.py`、`pyproject.toml`、`LICENSE`、`readme.md`（英文）。

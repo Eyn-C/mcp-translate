@@ -1379,6 +1379,20 @@ def main():
     assert d85b["accepted"] is True, d85b
     print("PASS R85 a refusal points at the same ticket, never at patch_chunk")
 
+    # R86: the export receipt must carry two complete absolute paths. Writing the
+    # directory once plus two bare file names gave the reader one linkable path
+    # and one dead one, and a chat model repeating it dropped the second entirely.
+    j86 = tool("open_job", {"title": "export-paths", "chunk_chars": 100,
+                            "source_text": "The lamp was still burning.\n\nHe put it out."})
+    p86 = tool("pull_chunk", {"job_id": j86["job_id"]})
+    d86 = tool("deliver", {"ticket": p86["ticket"], "text": "灯还亮着。\n\n他把它吹灭了。"})
+    ex86 = d86.get("export") or {}
+    assert len(ex86.get("paths") or []) == 2, ex86
+    for one in ex86["paths"]:
+        assert one in ex86["message"], (one, ex86["message"])
+        assert Path(one).exists(), one
+    print("PASS R86 export receipt carries both full paths")
+
     # R84: paths follow the platform, not the machine that happened to build it —
     # state under XDG / Application Support / LOCALAPPDATA, deliverables under the
     # documents folder each desktop actually uses (localized on Linux)

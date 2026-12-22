@@ -2264,9 +2264,12 @@ def _export_both(job: dict) -> dict:
     if txt.get("ok"):
         md["txt_path"] = txt["path"]
         md["paths"] = [md["path"], txt["path"]]
-        md["message"] = (f"成品已导出到 {Path(md['path']).parent}："
-                         f"{Path(md['path']).name}（带 QC 头）与 "
-                         f"{Path(txt['path']).name}（纯译文）")
+        # Two complete absolute paths, one per line. Writing the directory once
+        # and then two bare file names is what produced a quote with one linkable
+        # path and one dead one: a client can only linkify what it can see whole.
+        md["message"] = (f"成品已导出（{len(_submitted(job))}/{len(job['chunks'])} 块）：\n"
+                         f"带 QC 头：{md['path']}\n"
+                         f"纯译文：{txt['path']}")
     removed = _prune_superseded(job) if _cursor(job) is None else []
     if removed:
         md["cleaned"] = removed
