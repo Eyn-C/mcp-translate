@@ -1996,6 +1996,14 @@ def main():
     assert "repaired" not in d110c, d110c
     print("PASS R110 two senses of one term both pass QC, and the server never picks")
 
+    # R111: a model that answers with the call's argument object instead of the
+    # paragraph ("{ticket: ..., text: ...}") is unwrapped, not stored as residue
+    env111, n111 = srv._strip_protocol(
+        '{\n "ticket": "t009.95bef3",\n "text": "「告诉他我马上就来，」他说完便放下了听筒。"\n}')
+    assert n111 == 0 and env111 == "「告诉他我马上就来，」他说完便放下了听筒。", (env111, n111)
+    assert srv._strip_protocol("第一段。\n\n第二段。")[0] == "第一段。\n\n第二段。"
+    print("PASS R111 a JSON envelope is unwrapped, ordinary prose is left alone")
+
     proc.terminate()
 
     print("SMOKE PASS")

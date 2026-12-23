@@ -842,6 +842,17 @@ def _strip_protocol(text: str) -> tuple[str, int]:
     Removing the markup is mechanical cleanup, like dropping a stray
     "translation:" prefix.
     """
+    if text.lstrip()[:1] == "{":
+        # the model wrote the call's argument object instead of the paragraph:
+        # {"ticket": "t009.95bef3", "text": "译文"}
+        try:
+            obj = json.loads(text)
+        except ValueError:
+            obj = None
+        if isinstance(obj, dict):
+            for key in ("text", "translation", "content"):
+                if isinstance(obj.get(key), str) and obj[key].strip():
+                    return _strip_protocol(obj[key])
     if "<" not in text:
         return text, 0
     total = 0

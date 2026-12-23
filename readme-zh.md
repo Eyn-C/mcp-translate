@@ -146,7 +146,7 @@ job 状态是纯 JSON，故意如此，方便直接打开：Windows 在 `%LOCALA
 ## 开发
 
 ```bash
-python smoke_test.py   # stdio 握手 + 主流程 + 110 条回归（R1–R110）
+python smoke_test.py   # stdio 握手 + 主流程 + 111 条回归（R1–R111）
 ```
 
 文件：`server.py`、`smoke_test.py`、`pyproject.toml`、`LICENSE`、`readme.md`。
