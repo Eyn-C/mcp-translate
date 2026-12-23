@@ -924,7 +924,7 @@ def main():
                                     "顺手把油桶也都加满了。"})
     assert d58b.get("accepted") is True, d58b
     stray58 = next(f for f in d58["findings"] if f["kind"] == "stray_latin")
-    assert stray58["paras"] == [1], stray58
+    assert stray58["paras"] == [0], stray58      # paragraph numbers are 0-based here
     print("PASS R58 leftover latin blocks the chunk:", stray58["words"])
 
     # R59: every delivery leaves a line behind, so a finished job can still say
@@ -1729,8 +1729,8 @@ def main():
         h / "Roaming" / "CherryStudio" / "Data" / "Files")
     print("PASS R84 state and output paths follow the platform")
 
-    # R100: latin the book is entitled to keep does not block — a URL, a roman
-    # numeral, and a spelling the glossary itself is written in
+    # R100: latin the book is entitled to keep does not block — a URL, a chapter
+    # numeral the source itself used, and a spelling the glossary is written in
     src100 = "Chapter III ends at https://example.com/aaron and that is that."
     j100 = tool("open_job", {"title": "latin-kept", "source_text": src100,
                              "chunk_chars": 4000, "glossary": {"Aaron": "Aaron"}})
@@ -1740,6 +1740,9 @@ def main():
                                     "Aaron 就此作罢，不再提这件事。"})
     assert d100.get("accepted") is True, d100
     assert "stray_latin" not in [f["kind"] for f in (d100.get("findings") or [])], d100
+    # ... but a word that only looks like a numeral is still English
+    assert srv._stray_latin("他说 MIX 一下就行了", set(), "he said mix it up") == ["MIX"]
+    assert srv._stray_latin("第三章 III", set(), "chapter III") == []
     print("PASS R100 a URL, a numeral and a latin rendering are kept")
 
     proc.terminate()

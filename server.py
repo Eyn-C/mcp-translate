@@ -1198,9 +1198,9 @@ def _qc(src_paras: list[str], trans: str, glossary: dict, target_lang: str,
     # written in (a term whose target side is latin stays latin on purpose).
     if {s.lower() for s in tgt_scripts} & {"han", "hiragana", "katakana", "hangul"}:
         keep = _latin_keep(glossary, aliases)
-        stray = _stray_latin(trans, keep)
+        stray = _stray_latin(trans, keep, src_joined)
         if stray:
-            where = [n + 1 for n, p in enumerate(t_paras) if _stray_latin(p, keep)]
+            where = [n for n, p in enumerate(t_paras) if _stray_latin(p, keep, src_joined)]
             findings.append({
                 "level": "error", "kind": "stray_latin",
                 "detail": f"中文句子里还留着英文单词: {', '.join(stray[:8])}"
@@ -1216,11 +1216,11 @@ def _qc(src_paras: list[str], trans: str, glossary: dict, target_lang: str,
 # the export of one real book carried 93 of them ("rattling", "meanwhile",
 # "hood"), which per-chunk QC at the time could not see at all.
 _LATIN_OK = {"www", "http", "https", "com", "org", "net", "io",
-             "mba", "ihop", "ram", "gmc", "bmw", "tv", "pc", "gps",
+             "mba", "ihop", "gmc", "bmw", "tv", "pc", "gps",
              "dna", "diy", "atm", "hiv", "usb", "dvd", "cd", "pdf"}
 
 _LATIN_TOKEN = re.compile(r"[A-Za-z][A-Za-z'\u2019\-]{2,}")
-_ROMAN = re.compile(r"^[IVXLCDM]+$")
+_ROMAN = re.compile(r"^M{0,3}(CM|CD|D?C{0,3})(XC|XL|L?X{0,3})(IX|IV|V?I{0,3})$")
 _NO_SCAN = re.compile(r"https?://\S+|www\.\S+|\S+@\S+\.\S+")
 
 
@@ -1234,7 +1234,19 @@ def _latin_keep(glossary: dict, aliases: dict[str, list[str]]) -> set[str]:
     return keep
 
 
-def _stray_latin(text: str, keep: set[str] | None = None) -> list[str]:
+def _is_numeral(token: str, src: str | None) -> bool:
+    """A chapter numeral ("III", "XIV") is ours to keep, but "MIX" and "CIVIL"
+    are roman-shaped English words: accept the token only when the source used
+    the same spelling in capitals as a numeral itself."""
+    if not (2 <= len(token) <= 7) or not token.isupper() or not _ROMAN.match(token):
+        return False
+    if src is None:
+        return True
+    return re.search(rf"(?<![A-Za-z]){token}(?![A-Za-z])", src) is not None
+
+
+def _stray_latin(text: str, keep: set[str] | None = None,
+                 src: str | None = None) -> list[str]:
     keep = set(_LATIN_OK) if keep is None else keep
     text = _NO_SCAN.sub(" ", text)          # a URL is not an untranslated word
     seen: list[str] = []
@@ -1243,7 +1255,7 @@ def _stray_latin(text: str, keep: set[str] | None = None) -> list[str]:
         low = w.lower().strip("'-")
         if len(low) < 3 or low in keep:
             continue
-        if _ROMAN.match(w.upper()) and w.isupper():
+        if _is_numeral(w, src):
             continue                         # III, XIV — chapter numerals
         if w not in seen:
             seen.append(w)
@@ -2795,15 +2807,17 @@ def _fix_hint(findings: list[dict], para_count: int,
                              f"、「{f.get('expected')}家两姐妹」就算译到，"
                              f"不必让姓氏单独出现")
         elif kind == "stray_latin":
-            # The usual cause is not laziness but nerves: on an explicit scene the
-            # model keeps the loaded words in English and writes the rest in
-            # Chinese. Say which words and where, and say the scene is allowed.
+            # The usual cause is not laziness but nerves: on a passage the model
+            # would rather not write, it keeps the loaded words in English and
+            # writes the rest in Chinese. Point at the words and the paragraph;
+            # say plainly that translating is the whole job here, whatever the
+            # subject matter — that wording has to fit any book, so no genre.
             words = "、".join((f.get("words") or [])[:8])
             where = f.get("paras") or []
             hints.append(f"第 {where} 段里 {words} 还留着英文原词，"
                          f"要把它们译成中文再重交（中文句子里不留英文单词）")
-            hints.append("这本书是虚构文学，露骨段落也要照常完整译成中文，"
-                         "不要留英文原词、不要跳写、不要缩写")
+            hints.append("原文的任何段落都要完整译出：不因为题材、措辞或难写就用英文原词顶替，"
+                         "也不跳过、不缩写")
         elif kind == "wrong_span":
             hints.append(f.get("detail", "") + " —— 重交时请译 ticket 里这一块的 source")
         else:
