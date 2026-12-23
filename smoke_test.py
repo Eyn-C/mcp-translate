@@ -1792,13 +1792,21 @@ def main():
     assert saved["translations"]["0"].get("accepted") is True, saved["translations"]
     st = tool("job_status", {"job_id": j102["job_id"]})
     assert st["done"] == 1 and not st["missing"], st
-    legacy = json.loads(json.dumps(saved))
-    legacy["translations"]["0"].pop("accepted")
-    legacy["translations"]["0"]["status"] = "error"
-    jf102.write_text(json.dumps(legacy, ensure_ascii=False), encoding="utf-8")
+    # a slot that only proves it was forced (no marker yet, older build) is kept
+    kept = json.loads(json.dumps(saved))
+    kept["translations"]["0"].pop("accepted")
+    kept["translations"]["0"]["status"] = "error"
+    jf102.write_text(json.dumps(kept, ensure_ascii=False), encoding="utf-8")
     st2 = tool("job_status", {"job_id": j102["job_id"]})
-    assert st2["done"] == 0, st2
-    print("PASS R102 an accepted slot survives reload; a legacy error slot is cleaned")
+    assert st2["done"] == 1 and not st2["missing"], st2
+    # a bare error slot with no such evidence is what `_migrate` exists to clean
+    legacy = json.loads(json.dumps(kept))
+    for k in ("forced", "patched"):
+        legacy["translations"]["0"].pop(k, None)
+    jf102.write_text(json.dumps(legacy, ensure_ascii=False), encoding="utf-8")
+    st3 = tool("job_status", {"job_id": j102["job_id"]})
+    assert st3["done"] == 0, st3
+    print("PASS R102 a forced slot survives reload; a bare legacy error slot is cleaned")
 
     # R103: jobs written before the marker existed must not lose a patch. The
     # patch is what marks the slot, so a leftover "error" from the patch itself
@@ -1825,6 +1833,42 @@ def main():
     slot = json.loads(jf103.read_text(encoding="utf-8"))["translations"]["0"]
     assert "Briggs" not in slot["text"] and slot.get("patched") is True, slot
     print("PASS R103 a patch on a pre-marker job survives the next read")
+
+    # R104: a chunk kept at error level on purpose must still reach the sheet.
+    # Withholding it turned a repairable paragraph into a missing span.
+    out104 = str(Path(TMP) / "state" / "flag-export.md")
+    ex104 = tool("export_job", {"job_id": j103["job_id"], "out_path": out104})
+    assert ex104["blocked"] == [] and ex104["exported"] == 1, ex104
+    assert 0 in ex104["flagged"], ex104
+    body104 = Path(out104).read_text(encoding="utf-8")
+    assert "布里格斯发动机咳嗽了两次才点着。" in body104, body104
+    assert "与此同时" in body104, body104
+    nc104 = tool("next_chunk", {"job_id": j103["job_id"]})
+    assert nc104["finished"] is True and "patch_chunk" in nc104["note"], nc104
+    print("PASS R104 a flagged chunk exports, and the hint points at patch_chunk")
+
+    # R105: once the last dirty paragraph is clean, the block is no longer
+    # "forced" — the header must stop claiming residue that is gone.
+    assert tool("job_status", {"job_id": j103["job_id"]})["forced"] != "", "expected forced"
+    q105 = tool("patch_chunk", {"job_id": j103["job_id"], "seq": 0, "para_index": 1,
+                                "text": "与此同时，天空一整个下午都灰着。"})
+    assert q105.get("status") == "ok", q105
+    st105 = tool("job_status", {"job_id": j103["job_id"]})
+    assert st105["forced"] == "" and st105["clean"] is True, st105
+    slot105 = json.loads(jf103.read_text(encoding="utf-8"))["translations"]["0"]
+    assert "forced" not in slot105, slot105
+    print("PASS R105 a patch that cleans the block clears the forced mark")
+
+    # R106: the stray report judges tokens exactly like QC — a chapter numeral the
+    # source itself uses is not residue, an uppercase English word is.
+    probe = {"chunks": [{"source": "Chapter III", "para_count": 1}],
+             "translations": {"0": {"text": "第三章 III", "status": "ok"}},
+             "glossary": {}, "target_lang": "zh-CN"}
+    assert srv._stray_chunks(probe) == [], srv._stray_chunks(probe)
+    probe["translations"]["0"]["text"] = "第三章 MIX 一下"
+    got106 = srv._stray_chunks(probe)
+    assert got106 and got106[0]["words"] == ["MIX"] and got106[0]["paras"] == [0], got106
+    print("PASS R106 the stray report uses the source, like QC does")
 
     proc.terminate()
 

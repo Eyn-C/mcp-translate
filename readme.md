@@ -63,7 +63,7 @@ Switch books with use_job(<title>). Do not explain. Do not write scripts.
 | `use_job` | Point the machine at one job by title or id; a bare `pull_chunk()` then works on it |
 | `pull_chunk` | Recommended entry: the server decides which chunk is next and returns ticket, source, paragraph count, the glossary slice that chunk uses, progress and one line of `next` |
 | `deliver` | Recommended entry: hand back the translation for that ticket; cleanup → QC → next ticket, or `accepted:false` + `fix`. The last accepted chunk auto-exports (`auto_export=false` to disable). `notes=[{term,as,why}]` files a deliberate alias — a name that is also a place can be rendered once and the header says so |
-| `patch_chunk` | Edit one paragraph of an **accepted** chunk; a patch that would fail QC is refused and the original kept |
+| `patch_chunk` | Edit one paragraph of an **accepted** chunk; a patch that would fail QC is refused and the original kept, unless the chunk is already flagged and the error count does not grow |
 | `next_chunk` | Manual entry: pending chunk plus frame, summary, boundary tails, deferrals and the last findings |
 | `next_chunks` | Up to 5 chunks in one call, for batching with `submit_frames` |
 | `submit_translation` | Submit one frame; `job_id`/`seq`/`source_sha`/`prev_source_sha` are validated before anything is written |
@@ -117,7 +117,7 @@ An unknown job returns `{"ok": false, "error": "job not found: …"}` instead of
 
 Non-space ratio windows by script pair: latin/Cyrillic/Arabic → CJK 0.20–0.80, CJK → latin 1.40–4.50, CJK → CJK 0.50–1.80, same script 0.60–1.80, unregistered code 0.20–3.00. Supported codes live in `_LANG_SCRIPTS`; a new language is one line there.
 
-An error stores nothing — the refused text is dropped (kinds, size, sha and a short head stay in `rejects`), so the chunk is still pending and the ticket still valid. Three refusals in a row defer the chunk so a job cannot deadlock; `retry_deferred` puts it back. A slot only ever holds text that passed QC, an accepted slot is final for `deliver`, and a delivery that is really another chunk's span is refused as `wrong_span` (≥50% of an accepted neighbour's 6-grams).
+An error stores nothing — the refused text is dropped (kinds, size, sha and a short head stay in `rejects`), so the chunk is still pending and the ticket still valid. Three refusals in a row defer the chunk so a job cannot deadlock; `retry_deferred` puts it back. A slot only ever holds text that passed QC — except a flagged chunk being repaired paragraph by paragraph: that text stays at error level until the last paragraph is clean, exports anyway and is listed in `flagged` — an accepted slot is final for `deliver`, and a delivery that is really another chunk's span is refused as `wrong_span` (≥50% of an accepted neighbour's 6-grams).
 
 ## Storage and export
 
@@ -145,7 +145,7 @@ A long context makes the model do four jobs at once: read the history, guess whe
 ## Development
 
 ```bash
-python smoke_test.py   # stdio handshake + main flow + 103 regressions (R1-R103)
+python smoke_test.py   # stdio handshake + main flow + 106 regressions (R1-R106)
 ```
 
 Files: `server.py`, `smoke_test.py`, `pyproject.toml`, `LICENSE`, `readme-zh.md`.

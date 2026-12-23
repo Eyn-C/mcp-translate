@@ -63,7 +63,7 @@ finished: true 时把 export.message（两条路径）原样告诉用户。
 | `use_job` | 把本机指针指向某个 job（标题或 id），之后 `pull_chunk()` 不带参数就翻这本 |
 | `pull_chunk` | 推荐入口：服务端决定下一块，只回票、原文、段数、本块用到的术语切片、进度和一句 `next` |
 | `deliver` | 推荐入口：交回这张票的译文，清洗 → QC → 下一张票，或 `accepted:false` + `fix`。最后一块通过即自动导出（`auto_export=false` 关掉）。`notes=[{term,as,why}]` 声明一次有意的别名——同名的地名可以自己定译法，导出头会写明 |
-| `patch_chunk` | 只改**已接收**块的某一段；改到 QC 不过会被拒绝，原文保留 |
+| `patch_chunk` | 只改**已接收**块的某一段；改到 QC 不过会被拒绝、原文保留；该块本来就 flagged 时，只要 error 条数不增加就收下 |
 | `next_chunk` | 手动挡：待翻块 + 帧 + 摘要 + 跨块尾部 + 延后列表 + 上次 findings |
 | `next_chunks` | 一次取 ≤5 块，配 `submit_frames` 做批处理 |
 | `submit_translation` | 提交单帧，`job_id`/`seq`/`source_sha`/`prev_source_sha` 在**写入前**全部校验 |
@@ -117,7 +117,7 @@ job 不存在时返回 `{"ok": false, "error": "job not found: …"}`，不抛�
 
 非空白字符比窗口按书写系统对取：拉丁/西里尔/阿拉伯 → 中日韩 0.20–0.80，中日韩 → 拉丁 1.40–4.50，中日韩 → 中日韩 0.50–1.80，同书写系统 0.60–1.80，未登记代码 0.20–3.00。支持的语言代码见 `_LANG_SCRIPTS`，加一种语言就是加一行。
 
-error 级**不落盘**：被拒的译文丢掉（只留 kinds、字数、sha 和开头一小段进 `rejects`），该块仍算没交，票仍有效，改好再交一次即可。连续三次被拒会 deferred 以免死锁，`retry_deferred` 可以放回。槽位里只放通过 QC 的译文；已接收的块对 `deliver` 是终局；交上来的其实是别的块的译文会被判 `wrong_span`（与某个已接收块有 ≥50% 的 6-gram 重合）。
+error 级**不落盘**：被拒的译文丢掉（只留 kinds、字数、sha 和开头一小段进 `rejects`），该块仍算没交，票仍有效，改好再交一次即可。连续三次被拒会 deferred 以免死锁，`retry_deferred` 可以放回。槽位里只放通过 QC 的译文——例外是正在逐段修的 flagged 块：它停在 error 级直到最后一段也干净，照常导出并在 `flagged` 里列出；已接收的块对 `deliver` 是终局；交上来的其实是别的块的译文会被判 `wrong_span`（与某个已接收块有 ≥50% 的 6-gram 重合）。
 
 ## 存储与导出
 
@@ -145,7 +145,7 @@ job 状态是纯 JSON，故意如此，方便直接打开：Windows 在 `%LOCALA
 ## 开发
 
 ```bash
-python smoke_test.py   # stdio 握手 + 主流程 + 103 条回归（R1–R103）
+python smoke_test.py   # stdio 握手 + 主流程 + 106 条回归（R1–R106）
 ```
 
 文件：`server.py`、`smoke_test.py`、`pyproject.toml`、`LICENSE`、`readme.md`。

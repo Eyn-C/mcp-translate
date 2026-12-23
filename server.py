@@ -1525,7 +1525,7 @@ def _migrate(job: dict) -> bool:
     for seq, rec in list((job.get("translations") or {}).items()):
         if not isinstance(rec, dict) or rec.get("status") != "error":
             continue
-        if rec.get("accepted"):
+        if rec.get("accepted") or rec.get("forced") or rec.get("patched"):
             # A slot written by this version is never legacy debris, even when it
             # still carries error-level findings: "accepted but flagged" is a real
             # state (third-try force, or a patch that fixed one paragraph of two).
@@ -1669,10 +1669,15 @@ def _stray_chunks(job: dict) -> list[dict]:
     keep = _latin_keep(job.get("glossary") or {}, _permitted(job))
     for i in _submitted(job):
         text = job["translations"][str(i)]["text"]
-        words = _stray_latin(text, keep)
+        src = job["chunks"][i]["source"]
+        # same source argument QC saw, or a chapter numeral QC waved through is
+        # re-flagged here and an uppercase English word is waved through instead
+        words = _stray_latin(text, keep, src)
         if not words:
             continue
-        paras = [n for n, p in enumerate(_paragraphs(text)) if _stray_latin(p, keep)]
+        src_paras = _paragraphs(src)
+        paras = [n for n, p in enumerate(_paragraphs(text))
+                 if _stray_latin(p, keep, src_paras[n] if n < len(src_paras) else src)]
         out.append({"chunk": i, "count": len(words), "words": words[:12],
                     "paras": paras})
     out.sort(key=lambda s: -s["count"])
@@ -2029,8 +2034,10 @@ def next_chunk(job_id: str) -> dict:
                    if job["translations"][str(i)].get("status") != "ok"]
         return {"ok": True, "finished": True, "qc_flagged": flagged,
                 "note": "no chunk left to translate; call export_job"
-                        + (f" (chunks {flagged} are still QC-flagged, fix them by "
-                           f"resubmitting the same index)" if flagged else "")}
+                        + (f" (chunks {flagged} are still QC-flagged: resubmitting "
+                           f"them is refused, fix a paragraph with "
+                           f"patch_chunk(job_id, seq, para_index, text))"
+                           if flagged else "")}
     chunk = job["chunks"][idx]
     rec = job["translations"].get(str(idx)) or {}
     prev_tail = prev_translation_tail = ""
@@ -2332,6 +2339,8 @@ def patch_chunk(job_id: str, seq: int, para_index: int, text: str) -> dict:
                 **({"repaired": repaired} if repaired else {})})
     if not repaired:
         rec.pop("repaired", None)
+    if level == "ok":
+        rec.pop("forced", None)   # the residue the force was recorded for is gone
     _write(job)
     out = {"ok": True, "ack": True, "seq": seq, "para_index": para_index,
            "status": level, "findings": findings,
@@ -2483,7 +2492,11 @@ def _export(job: dict, out_path: str = "", fmt: str = "md") -> dict:
         rec = job["translations"].get(str(i))
         if not rec:
             continue
-        if rec.get("status") == "error":     # belt and braces; _migrate removes these
+        if rec.get("status") == "error" and not rec.get("accepted"):
+            # Legacy debris only. An accepted block can sit at error level on
+            # purpose (a patch fixed one of two dirty paragraphs); dropping it
+            # here would delete a whole span from the finished book, so it is
+            # exported and reported in `flagged` instead.
             blocked.append(i)
             continue
         parts.append(rec["text"].strip())
@@ -2494,7 +2507,7 @@ def _export(job: dict, out_path: str = "", fmt: str = "md") -> dict:
                   if job["translations"][str(i)].get("verified") is False]
     repaired_total = sum(len(job["translations"][str(i)].get("repaired") or [])
                          for i in _submitted(job))
-    holes = _compact(sorted(set(missing) | set(_deferred(job))))
+    holes = _compact(sorted(set(missing) | set(_deferred(job)) | set(blocked)))
     forced = [i for i in _submitted(job)
               if job["translations"][str(i)].get("forced")]
     declared = [f"{d.get('term')}→{d.get('as')}" for d in cons.get("declared") or []]
