@@ -36,6 +36,9 @@ Cherry Studio：
 你是翻译。任务状态全由 MCP 保管，你不需要记任何编号。
 
 新书：open_job(title=书名, source_path=文件路径, target_lang="zh-CN")
+开工前先审字典，只审两轮：
+  audit_glossary(round=1) → set_glossary(entries=[{term, rendering, note}], skip=[{term, why}])
+  audit_glossary(round=2) → set_glossary(entries=[...], round=2)   # 第二轮提交即冻结
 接着翻：pull_chunk()
 
 之后反复：把返回的 source 译成中文 → deliver(ticket=上一步返回的 ticket, text=译文)。
@@ -75,6 +78,8 @@ finished: true 时把 export.message（两条路径）原样告诉用户。
 | `retry_deferred` | 把延后的块放回队列 |
 | `rechunk` | 给未翻译的尾部换块大小；已有译文保留，源文校验逐字节一致 |
 | `add_glossary` | 补术语；与账户级表冲突的译法会被拒绝并告诉你该用哪个。一个词指两样东西时用 `senses=[{rendering, note}, …]` |
+| `audit_glossary` | 开工前审字典：第一轮给出从原文挖出的专名和它们实际出现的地方，第二轮给出合并后的表加上机器能看见的全部冲突（两个词共用一个译法、译法里还是拉丁字母、原文里根本没有这个词） |
+| `set_glossary` | 写回审过的字典；要么全收要么全不收，每条带 `kind` 和一句 `note`。第二轮提交即冻结，此后 QC 按它硬校验，导出附录写明字典到底审没审 |
 | `remember_glossary` | 把某个 job 的术语提升为 `glossary.json`，`overrides={"Arron":"亚伦"}` 一次改掉全系列 |
 | `glossary_lookup` | 查字典：给一段文字返回该用的译名，不给则返回全表（前 300 条） |
 
@@ -146,7 +151,7 @@ job 状态是纯 JSON，故意如此，方便直接打开：Windows 在 `%LOCALA
 ## 开发
 
 ```bash
-python smoke_test.py   # stdio 握手 + 主流程 + 113 条回归（R1–R113）
+python smoke_test.py   # stdio 握手 + 主流程 + 119 条回归（R1–R119）
 ```
 
 文件：`server.py`、`smoke_test.py`、`pyproject.toml`、`LICENSE`、`readme.md`。

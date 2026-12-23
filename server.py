@@ -958,12 +958,18 @@ def _ambiguous(job: dict) -> dict:
 
 def _soft_terms(job: dict) -> set[str]:
     """Renderings the server is not sure of yet: warn, never block, until a
-    second chunk confirms them. Two ways to be unsure — the server guessed it in
-    one chunk, or another book taught it and this one has not used it twice.
-    This is about confidence, not about what kind of word it is: a person, a
+    second chunk confirms them. Three ways to be unsure — the server guessed it in
+    one chunk, another book taught it and this one has not used it twice, or the
+    audit itself filed the word as an ordinary noun. That last one is a naming
+    preference, not a contract: nobody can say from the sheet whether a given
+    paragraph wants 社会 or 社群, and refusing a whole chunk over it would cost
+    more than the drift it prevents. Confidence, not word class: a person, a
     place and a pickup truck all follow the same rule."""
     origin = job.get("glossary_origin") or {}
-    return {t for t, o in origin.items() if o in ("learned", "imported")}
+    kinds = job.get("glossary_kind") or {}
+    return ({t for t, o in origin.items() if o in ("learned", "imported")}
+            | {t for t, o in origin.items()
+               if o == "planned" and kinds.get(t) == "other"})
 
 
 # ------------------------------------------------------- repairing a term miss
@@ -1574,6 +1580,11 @@ _NAME_GLUE = frozenset("说问道喊叫答想让看走来去到在把被给跟�
 # Category words that attach to a name without renaming it: the Ram *truck* is
 # 公羊车, and a ranger station is 护林站; neither is a new proper noun.
 _NAME_CATEGORY = frozenset("车卡船站队号家桥厂店村镇县州城楼宅院室门窗皮")
+# Suffixes that make a name part of a longer *ordinary* noun in Chinese: 福斯特先生
+# and 条件设置中心 use the agreed rendering, they do not rename anybody.
+_NAME_SUFFIX = ("先生", "女士", "小姐", "太太", "博士", "教授", "老师", "医生",
+                "大夫", "长官", "校长", "主任", "中心", "公司", "学院", "大学",
+                "学校", "局长", "部長", "部长")
 
 
 def _never_bare(src: str, trans: str, term: str, tgt: str,
@@ -1604,6 +1615,7 @@ def _never_bare(src: str, trans: str, term: str, tgt: str,
              and not any(h in r for r in renderings)
              and not any(ch in _NAME_GLUE or ch in _NAME_CATEGORY
                          for ch in h[len(tgt):])
+             and not any(s.startswith(h[len(tgt):]) for s in _NAME_SUFFIX)
              and not _count_term(src, h)}
     if not hosts:
         return None
@@ -1805,6 +1817,8 @@ def _consistency(job: dict, limit: int = 20) -> dict:
     trans = job["translations"]
     aliases = _permitted(job)
     drift: list[dict] = []
+    drift_soft: list[dict] = []
+    soft = _soft_terms(job)
     never: dict[tuple[str, str], dict] = {}
     pending: set[int] = set()
     for term, tgt in glossary.items():
@@ -1838,18 +1852,24 @@ def _consistency(job: dict, limit: int = 20) -> dict:
         if not bad:
             continue
         stamp = added.get(term, "")
-        drift.append({
+        row = {
             "term": term, "expected": str(tgt), "chunks": bad,
             "added_at": stamp,
             "submitted_before_term_existed": [i for i in bad
                                               if stamp and trans[str(i)].get("at", "") <= stamp],
-        })
+        }
+        # An ordinary noun the audit filed under `other` can be written another
+        # way without the book drifting; QC already only warns for it, so the
+        # export verdict must not go strict through this side door.
+        (drift_soft if term in soft else drift).append(row)
     weak = _weak_coverage(job)
     stray = _stray_chunks(job)
     return {"terms_checked": len(glossary),
             "drift": drift[:limit],
             "drift_terms": len(drift),
             "drift_chunks": sorted({i for d in drift for i in d["chunks"]}),
+            "drift_soft_terms": len(drift_soft),
+            "drift_soft": drift_soft[:limit],
             "swapped": sorted(never.values(), key=lambda d: -d["mentions"])[:limit],
             "swapped_chunks": sorted({i for v in never.values() for i in v["chunks"]}),
             "weak_coverage": weak[:limit],
@@ -2615,9 +2635,14 @@ def job_status(job_id: str) -> dict:
                        "max_seconds": secs[-1] if secs else None,
                        "total_seconds": round(sum(secs), 1)},
             "integrity": integ,
+            "glossary_audited": job.get("glossary_audited") or None,
+            "glossary_planned": len([t for t, o in
+                                     (job.get("glossary_origin") or {}).items()
+                                     if o == "planned"]),
             "next_index": cursor, "finished": cursor is None,
             "clean": cursor is None and not missing and not flagged and integ["ok"],
             "consistency": {"clean": cons["clean"], "drift_terms": cons["drift_terms"],
+                            "drift_soft_terms": cons.get("drift_soft_terms", 0),
                             "drift_chunks": cons["drift_chunks"],
                             "swapped_chunks": cons["swapped_chunks"],
                             "pending_chunks": cons["pending_chunks"]}}
@@ -2657,6 +2682,8 @@ def check_consistency(job_id: str) -> dict:
     out = {"ok": True, "job_id": job_id, "title": job["title"],
            "terms_checked": cons["terms_checked"], "drift": cons["drift"],
            "drift_chunks": cons["drift_chunks"],
+           "drift_soft": cons.get("drift_soft") or [],
+           "drift_soft_terms": cons.get("drift_soft_terms") or 0,
            "swapped": cons["swapped"], "swapped_chunks": cons["swapped_chunks"],
            "declared": cons["declared"],
            "weak_coverage": cons["weak_coverage"],
@@ -2775,6 +2802,11 @@ def _errata(job: dict) -> dict:
         {"item": "未单独出现的译名",
          "measured": f"{len(swapped)} 词" if swapped else "0",
          "threshold": "= 0", "ok": not swapped},
+        {"item": "字典审查",
+         "measured": (f"{(job.get('glossary_audited') or {}).get('rounds', 0)} 轮"
+                      if job.get("glossary_audited") else "未完成"),
+         "threshold": "必须完成",
+         "ok": bool(job.get("glossary_audited"))},
         {"item": "中文段落内的真英文",
          "measured": f"{len(stray)} 块" if stray else "0",
          "threshold": "= 0", "ok": not stray},
@@ -2859,6 +2891,32 @@ def _errata_md(job: dict, e: dict | None = None) -> str:
             lines.append(f"- `{d['term']}` → 「{d['as']}」"
                          + (f"（{d['why']}）" if d.get("why") else ""))
         lines.append("")
+    audited = job.get("glossary_audited") or {}
+    if g_ := (job.get("glossary") or {}):
+        if audited:
+            # The sheet is the book's naming contract; a reader checking "why is
+            # Benz 本茨 here and 奔驰 there" needs the note that decided it.
+            notes = job.get("glossary_notes") or {}
+            senses = job.get("glossary_senses") or {}
+            bits = []
+            for term, tgt in list(g_.items())[:60]:
+                alts = _senses(senses, term)
+                if alts:
+                    bits.append(f"`{term}`→" + "／".join(
+                        s["rendering"] + (f"（{s['note']}）" if s.get("note") else "")
+                        for s in alts))
+                elif notes.get(term):
+                    bits.append(f"`{term}`→{tgt}（{notes[term]}）")
+                else:
+                    bits.append(f"`{term}`→{tgt}")
+            lines += [f"**定稿术语**（{len(g_)} 条，审查 {audited.get('rounds', 0)} 轮）",
+                      "", "、".join(bits)
+                      + (f"　等 {len(g_)} 条" if len(g_) > 60 else ""), ""]
+            skipped = job.get("glossary_skipped") or {}
+            if skipped:
+                lines += ["**审查时跳过**", "",
+                          "、".join(f"`{t}`（{w}）" if w else f"`{t}`"
+                                   for t, w in list(skipped.items())[:40]), ""]
     meta = {"job": job["id"], "title": job.get("title", ""), "chunks": e["total"],
             "exported": e["exported"], "glossary_rev": job.get("glossary_rev", 0),
             "verdict": e["verdict"], "at": time.strftime("%Y-%m-%dT%H:%M:%S")}
@@ -3385,6 +3443,11 @@ def pull_chunk(job_id: str = "") -> dict:
            "next": f"把 source 译成 {job['target_lang']}，然后 "
                    f"deliver(ticket={_ticket(job, idx)}, text=译文)"}
     out.update(_glossary_view(job, chunk["source"]))
+    if not done and not job.get("glossary_audited"):
+        # Said once, before the first paragraph exists: a sheet line that only
+        # surfaces at export time is a report on a book that is already written.
+        out["audit"] = ("字典还没审过：audit_glossary(round=1) → set_glossary → "
+                        "audit_glossary(round=2) → set_glossary(round=2) 冻结后再翻")
     new_names = _new_names(job, idx)
     if new_names:
         out["new_names"] = new_names
@@ -3706,6 +3769,231 @@ def glossary_lookup(job_id: str = "", text: str = "") -> dict:
     return {"ok": True, "job_id": job["id"], "glossary": dict(list(g.items())[:300]),
             "glossary_total": len(g), "truncated": len(g) > 300,
             "global_total": len(_global_glossary()), **marks}
+
+
+# ------------------------------------------------------------- glossary audit
+
+def _contexts(job: dict, term: str, n: int = 2, width: int = 70) -> list[str]:
+    """Two places the term is really used, whitespace-folded. A rendering is
+    decided from usage, not spelling: `Ford` in "Oh, Ford!" is an interjection,
+    `Benz` after "Mr." is a man and after "the" is a car."""
+    out: list[str] = []
+    pat = re.compile(r"(?<![A-Za-z0-9])" + re.escape(term) + r"(?![A-Za-z0-9])")
+    for ch in job["chunks"]:
+        src = ch["source"]
+        for m in pat.finditer(src):
+            s, e = max(0, m.start() - width), min(len(src), m.end() + width)
+            snip = re.sub(r"\s+", " ", src[s:e]).strip()
+            if snip not in out:
+                out.append(snip)
+            if len(out) >= n:
+                return out
+    return out
+
+
+def _audit_flags(term: str, cand: dict, src_all: str) -> list[str]:
+    """Mechanical observations about one candidate — no semantics, no verdict.
+    Everything here is a reason the model should look twice, not a decision."""
+    flags: list[str] = []
+    if cand.get("in_glossary"):
+        flags.append("已在字典里，没有异议可以跳过")
+    if len(term) >= 2 and term.isupper():
+        flags.append("全大写：多半是缩写或题名，通常保留原样")
+    if term[:1].isupper() and re.search(
+            r"(?<![A-Za-z])" + re.escape(term.lower()) + r"(?![A-Za-z])", src_all):
+        flags.append("同一拼写另有小写用法：可能也是普通词")
+    if cand.get("count", 0) >= 20:
+        flags.append("高频：可能是头衔或普通词，而不是人名")
+    return flags
+
+
+def _audit_conflicts(job: dict) -> list[dict]:
+    """What a machine can see in a term sheet without knowing the language: two
+    words wearing one rendering, a rendering that is still latin, a planned term
+    nobody ever says. Only `planned` entries are checked for the last two —
+    an inherited series entry is allowed to miss this particular book."""
+    g = job.get("glossary") or {}
+    origin = job.get("glossary_origin") or {}
+    senses = job.get("glossary_senses") or {}
+    src_all = "\n".join(c["source"] for c in job["chunks"])
+    cjk_target = bool(_target_scripts(job.get("target_lang") or "zh-CN"))
+    out: list[dict] = []
+    by_render: dict[str, list[str]] = {}
+    for term, tgt in g.items():
+        by_render.setdefault(str(tgt), []).append(term)
+    for tgt, terms in by_render.items():
+        if len(terms) > 1:
+            out.append({"kind": "shared_rendering", "rendering": tgt,
+                        "terms": sorted(terms),
+                        "hint": "两个不同的词配了同一个译法。若确指同一人/物，"
+                                "在 note 里写明并保留；否则改掉其中一个"})
+    for term, tgt in g.items():
+        if origin.get(term) != "planned":
+            continue
+        tgt = str(tgt)
+        if not _mentions(src_all, term):
+            out.append({"kind": "not_in_source", "term": term,
+                        "hint": "原文里找不到这个词，检查拼写或大小写"})
+            continue
+        if _senses(senses, term) or not cjk_target:
+            continue
+        if re.search(r"[（(／/、]", tgt):
+            out.append({"kind": "render_with_note", "term": term, "rendering": tgt,
+                        "hint": "译法里带了括号或并列：正文通常只写其中最短的那个形式，"
+                                "把说明和变体放 note，rendering 只留正文真正会出现的写法"})
+        elif _LATIN_WORD.search(tgt) and tgt.strip() != str(term).strip():
+            out.append({"kind": "latin_rendering", "term": term, "rendering": tgt,
+                        "hint": "译法里还有拉丁字母；要保留原型（缩写、型号）可忽略"})
+        elif tgt.strip() == str(term).strip():
+            out.append({"kind": "same_as_source", "term": term,
+                        "hint": "译法与原文相同，等于不译；确认是有意保留"})
+    return out
+
+
+@mcp.tool()
+@_serialized("job_id")
+def audit_glossary(job_id: str, round: int = 1, limit: int = 40,
+                   offset: int = 0) -> dict:
+    """Build the term sheet before the first chunk, in at most two rounds.
+
+    Round 1 hands over the candidates mined from the source together with the
+    places they are used; the model decides a rendering for each or skips it with
+    a reason. Round 2 hands back the merged sheet plus every conflict a machine
+    can see, and asks for corrections only. A frozen sheet is a contract: QC
+    enforces it from then on, and the export appendix states whether the sheet was
+    audited at all."""
+    job, err = _job(job_id)
+    if err:
+        return err
+    if round not in (1, 2):
+        return {"ok": False, "error": "round must be 1 or 2"}
+    if round == 2 or (job.get("glossary_audited") or {}).get("rounds"):
+        return {"ok": True, "round": 2, "job_id": job["id"],
+                "glossary": job.get("glossary") or {},
+                "senses": job.get("glossary_senses") or {},
+                "conflicts": _audit_conflicts(job),
+                "howto": "只改被标出的行：set_glossary(entries=[...], round=2)。"
+                         "这一轮提交即冻结字典，之后进入 pull_chunk。",
+                "next": "set_glossary(round=2)"}
+    # Mined fresh and deeper than `open_job`'s list on purpose: the audit wants
+    # every name the book has (a Russian novel has hundreds), while promotion of a
+    # finished book into the account table keeps its own, narrower rule.
+    cands = _name_candidates(job["chunks"], job.get("glossary") or {}, limit=200)
+    src_all = "\n".join(c["source"] for c in job["chunks"])
+    rows = []
+    for c in cands[max(0, offset):max(0, offset) + max(1, limit)]:
+        term = c["name"]
+        rows.append({"term": term, "count": c["count"],
+                     "first_chunk": c["first_chunk"], "script": c["script"],
+                     "existing": (job.get("glossary") or {}).get(term),
+                     "flags": _audit_flags(term, c, src_all),
+                     "contexts": _contexts(job, term)})
+    return {"ok": True, "round": 1, "job_id": job["id"], "candidates": rows,
+            "mined": len(cands),
+            "more_candidates": max(0, len(cands) - max(0, offset) - len(rows)),
+            "howto": "给每个候选一个译法，或明确跳过："
+                     "set_glossary(entries=[{term, rendering, kind, note}], "
+                     "skip=[{term, why}])。kind 决定这件事有多硬：person / place / "
+                     "brand / work 是硬约束，全书都必须这么写；普通名词（社会、战争、"
+                     "稳定这类，常小写出现）写 kind='other'，只作提示不算硬要求。"
+                     "rendering 只写正文里真正会出现的最短形式（「伽马」而不是「伽马种姓」），"
+                     "不要在 rendering 里加括号或并列，说明和变体放 note。"
+                     "一个词有两种指称时写 senses=[{rendering, note}]。",
+            "next": "set_glossary(round=1)，然后 audit_glossary(round=2) 看冲突"}
+
+
+@mcp.tool()
+@_serialized("job_id")
+def set_glossary(job_id: str, entries: list | None = None,
+                 skip: list | None = None, round: int = 1) -> dict:
+    """Write the sheet decided in the audit. Line by line: an entry the server
+    cannot check is named in `rejected` while the rest land — one stray typo must
+    not cost a page of good decisions. The round-2 submission freezes the sheet."""
+    job, err = _job(job_id)
+    if err:
+        return err
+    if round not in (1, 2):
+        return {"ok": False, "error": "round must be 1 or 2"}
+    src_all = "\n".join(c["source"] for c in job["chunks"])
+    cjk_target = bool(_target_scripts(job.get("target_lang") or "zh-CN"))
+    clean: dict[str, str] = {}
+    senses_in: dict[str, list] = {}
+    bad: list[dict] = []
+    seen: set[str] = set()
+    for raw in entries or []:
+        if not isinstance(raw, dict):
+            bad.append({"entry": raw, "why": "不是对象"})
+            continue
+        term = str(raw.get("term") or "").strip()
+        rendering = str(raw.get("rendering") or "").strip()
+        if not term:
+            bad.append({"entry": raw, "why": "term 为空"})
+            continue
+        if term in seen:
+            bad.append({"term": term, "why": "同一次提交里重复"})
+            continue
+        if not _mentions(src_all, term):
+            bad.append({"term": term, "why": "原文里找不到这个词"})
+            continue
+        if not rendering:
+            bad.append({"term": term, "why": "rendering 为空；不要的词放 skip"})
+            continue
+        if cjk_target and rendering != term and not re.search(r"[\u4e00-\u9fff]", rendering):
+            bad.append({"term": term,
+                        "why": "目标语是中文，译法里没有汉字；要保留原样就让 rendering 与 term 相同"})
+            continue
+        kind = str(raw.get("kind") or "other").lower()
+        if kind not in ("person", "place", "brand", "work", "other"):
+            kind = "other"
+        seen.add(term)
+        clean[term] = rendering
+        job.setdefault("glossary_kind", {})[term] = kind
+        if raw.get("note"):
+            job.setdefault("glossary_notes", {})[term] = str(raw["note"])
+        if raw.get("senses"):
+            items = _senses({term: raw["senses"]}, term)
+            if items:
+                senses_in[term] = items
+    if bad:
+        if not clean:
+            return {"ok": False, "error": "entries rejected", "rejected": bad,
+                    "hint": "改掉被拒的条目再提交；这次一条也没写入"}
+    skipped: dict[str, str] = {}
+    for raw in skip or []:
+        if isinstance(raw, dict) and str(raw.get("term") or "").strip():
+            skipped[str(raw["term"]).strip()] = str(raw.get("why") or "")
+        elif isinstance(raw, str) and raw.strip():
+            skipped[raw.strip()] = ""
+    job.setdefault("glossary_skipped", {}).update(skipped)
+    origin = job.setdefault("glossary_origin", {})
+    now = time.strftime("%Y-%m-%dT%H:%M:%S")
+    for term, rendering in clean.items():
+        job.setdefault("glossary", {})[term] = rendering
+        origin[term] = "planned"
+        job.setdefault("glossary_added", {})[term] = now
+    if senses_in:
+        job.setdefault("glossary_senses", {}).update(senses_in)
+    job["glossary_rev"] = int(job.get("glossary_rev", 0)) + 1
+    frozen = round >= 2
+    if frozen:
+        job["glossary_audited"] = {"rounds": 2, "at": now,
+                                   "entries": len(job.get("glossary") or {})}
+    _write(job)
+    out = {"ok": True, "accepted": sorted(clean), "skipped": sorted(skipped),
+           "glossary_size": len(job.get("glossary") or {}),
+           "glossary_rev": job["glossary_rev"],
+           "conflicts": _audit_conflicts(job), "frozen": frozen}
+    if bad:
+        out["rejected"] = bad
+        out["rejected_hint"] = "这些条目没写入；别的已经收了。改好再补一次即可"
+    if frozen:
+        out["next"] = "字典已冻结：pull_chunk 进入按块翻译，QC 按这张表硬校验"
+    else:
+        out["next"] = "audit_glossary(round=2) 看冲突，再 set_glossary(round=2) 冻结"
+    if _submitted(job):
+        out["warning"] = ("这本已经翻译过一部分；改字典只影响后续块与导出的判定，"
+                          "不会回头改已入库的正文")
+    return out
 
 
 @mcp.tool()

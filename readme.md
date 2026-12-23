@@ -36,6 +36,9 @@ System prompt:
 You are the translator. All task state lives in the MCP server; you never keep an id.
 
 New book:  open_job(title=<book title>, source_path=<file path>, target_lang="zh-CN")
+Audit the sheet first, two rounds:
+  audit_glossary(round=1) -> set_glossary(entries=[{term, rendering, note}], skip=[{term, why}])
+  audit_glossary(round=2) -> set_glossary(entries=[...], round=2)   # round 2 freezes it
 Resume:    pull_chunk()
 
 Then repeat: translate the returned `source` -> deliver(ticket=<ticket from the previous reply>, text=<translation>).
@@ -75,6 +78,8 @@ Switch books with use_job(<title>). Do not explain. Do not write scripts.
 | `retry_deferred` | Put deferred chunks back in the queue |
 | `rechunk` | Change the chunk size of the untranslated tail; earlier translations kept, source verified byte-identical |
 | `add_glossary` | Add or override a term; a rendering that contradicts the account-wide table is refused and the one in force is returned. One word, two things: pass `senses=[{rendering, note}, …]` |
+| `audit_glossary` | Open a book by auditing its term sheet first: round 1 returns the mined names with the places they occur, round 2 returns the merged sheet plus every machine-visible conflict (two words on one rendering, a rendering still in latin, a term nobody says) |
+| `set_glossary` | Write the sheet decided in the audit; all-or-nothing, one line per term with `kind` and a one-sentence `note`. The round-2 submission freezes it — from then on QC enforces it and the export appendix states whether the sheet was audited at all |
 | `remember_glossary` | Promote a job's terms into `glossary.json`, optionally rewriting a name series-wide (`overrides={"Arron":"亚伦"}`) |
 | `glossary_lookup` | The dictionary: renderings for a given text, or the whole table (first 300) |
 
@@ -146,7 +151,7 @@ A long context makes the model do four jobs at once: read the history, guess whe
 ## Development
 
 ```bash
-python smoke_test.py   # stdio handshake + main flow + 113 regressions (R1-R113)
+python smoke_test.py   # stdio handshake + main flow + 119 regressions (R1-R119)
 ```
 
 Files: `server.py`, `smoke_test.py`, `pyproject.toml`, `LICENSE`, `readme-zh.md`.

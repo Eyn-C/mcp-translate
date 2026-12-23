@@ -2012,6 +2012,12 @@ def main():
     j112 = tool("open_job", {"title": "appendix-placement",
                              "source_text": "Mira walked to the gate.\n\nThe gate was old.",
                              "chunk_chars": 4000, "glossary": {"Mira": "米拉"}})
+    a112 = tool("audit_glossary", {"job_id": j112["job_id"], "round": 1})
+    assert a112.get("ok") is True and a112["round"] == 1, a112
+    s112 = tool("set_glossary", {"job_id": j112["job_id"], "round": 2,
+                                 "entries": [{"term": "Mira", "rendering": "米拉",
+                                              "kind": "person"}]})
+    assert s112.get("ok") and s112.get("frozen") is True, s112
     p112 = tool("pull_chunk", {"job_id": j112["job_id"]})
     d112 = tool("deliver", {"ticket": p112["ticket"],
                             "text": "米拉走到了大门口。\n\n那扇门很旧了。"})
@@ -2040,6 +2046,129 @@ def main():
     assert "第 0 块第 0 段" in t113 and "`Mira`" in t113, t113[-900:]
     assert "米娜推开门" in t113, t113[-900:]
     print("PASS R113 a dropped name becomes a located lead, not a refusal")
+
+    # R114: the sheet is audited before the first chunk and frozen after round 2.
+    # A frozen entry is a contract, not a suggestion: the loop enforces it.
+    j114 = tool("open_job", {"title": "audit-freezes",
+                             "source_text": "Then Bernard walked in.\n\n"
+                                            "The room was empty and Bernard said nothing.\n\n"
+                                            "Bernard left.",
+                             "chunk_chars": 4000})
+    a114 = tool("audit_glossary", {"job_id": j114["job_id"], "round": 1})
+    terms114 = {c["term"] for c in a114["candidates"]}
+    assert "Bernard" in terms114, a114
+    s114 = tool("set_glossary", {"job_id": j114["job_id"], "round": 2,
+                                 "entries": [{"term": "Bernard", "rendering": "伯纳德",
+                                              "kind": "person"}]})
+    assert s114.get("ok") and s114.get("frozen") is True, s114
+    a114b = tool("audit_glossary", {"job_id": j114["job_id"], "round": 2})
+    assert a114b["glossary"]["Bernard"] == "伯纳德", a114b
+    p114 = tool("pull_chunk", {"job_id": j114["job_id"]})
+    d114 = tool("deliver", {"ticket": p114["ticket"],
+                            "text": "他走了进来。\n\n房间里空无一人，他一言不发。\n\n他离开了。"})
+    assert d114.get("accepted") is False, d114
+    assert any(f.get("term") == "Bernard" for f in d114["findings"]), d114
+    print("PASS R114 a two-round audit freezes the sheet, and the loop enforces it")
+
+    # R115: two different words wearing one rendering is reported before a single
+    # chunk is translated — the Lenina/Lena collision that let one book be renamed
+    # by another book's dictionary.
+    j115 = tool("open_job", {"title": "audit-collision",
+                             "source_text": "Then Lenina walked in.\n\n"
+                                            "Lenina smiled at the light.\n\nLena stayed.",
+                             "chunk_chars": 4000, "glossary": {"Lena": "莉娜"}})
+    tool("audit_glossary", {"job_id": j115["job_id"], "round": 1})
+    s115 = tool("set_glossary", {"job_id": j115["job_id"], "round": 1,
+                                 "entries": [{"term": "Lenina", "rendering": "莉娜"}]})
+    shared = [c for c in s115["conflicts"] if c["kind"] == "shared_rendering"]
+    assert shared and set(shared[0]["terms"]) == {"Lena", "Lenina"}, s115
+    s115b = tool("set_glossary", {"job_id": j115["job_id"], "round": 2,
+                                  "entries": [{"term": "Lenina", "rendering": "莉妮娅"}]})
+    assert not [c for c in s115b["conflicts"] if c["kind"] == "shared_rendering"], s115b
+    assert s115b["frozen"] is True, s115b
+    print("PASS R115 two words on one rendering are reported before translating")
+
+    # R116: one stray entry does not cost the whole page — the good lines land and
+    # the bad one comes back named. Nothing at all lands only when nothing is good.
+    j116 = tool("open_job", {"title": "audit-partial",
+                             "source_text": "Mira walked in.\n\nThe gate was old.",
+                             "chunk_chars": 4000})
+    s116 = tool("set_glossary", {"job_id": j116["job_id"], "round": 1,
+                                 "entries": [{"term": "Mira", "rendering": "米拉"},
+                                             {"term": "Nobody", "rendering": "无人"}]})
+    assert s116["ok"] is True, s116
+    assert s116["accepted"] == ["Mira"], s116
+    assert [r["term"] for r in s116["rejected"]] == ["Nobody"], s116
+    g116 = tool("audit_glossary", {"job_id": j116["job_id"], "round": 2})["glossary"]
+    assert "Mira" in g116 and "Nobody" not in g116, g116
+    s116b = raw("set_glossary", {"job_id": j116["job_id"], "round": 1,
+                                 "entries": [{"term": "Nobody", "rendering": "无人"}]})
+    assert s116b["ok"] is False and s116b["rejected"], s116b
+    print("PASS R116 one stray entry is named, the rest of the page still lands")
+
+    # R117: the audit's own word class decides how hard the sheet is. A noun the
+    # model filed as `other` is a preference and only warns; a person is a
+    # contract. Without this split, 社会/战争/稳定 in a real sheet refuse chunks
+    # over synonyms no one could have called wrong.
+    src117 = "Then Bernard walked in.\n\nSociety pressed on Bernard.\n\nBernard left."
+    for tag, keep_name, expect in (("soft", True, "accepted"), ("hard", False, "refused")):
+        j117 = tool("open_job", {"title": f"audit-class-{tag}", "source_text": src117,
+                                 "chunk_chars": 4000, "force": tag == "hard"})
+        s117 = tool("set_glossary", {"job_id": j117["job_id"], "round": 2,
+                                     "entries": [
+                                         {"term": "Bernard", "rendering": "伯纳德",
+                                          "kind": "person"},
+                                         {"term": "Society", "rendering": "社会",
+                                          "kind": "other"}]})
+        assert s117["frozen"] is True, s117
+        p117 = tool("pull_chunk", {"job_id": j117["job_id"]})
+        head = "伯纳德走了进来。" if keep_name else "他走了进来。"
+        d117 = tool("deliver", {"ticket": p117["ticket"],
+                                "text": f"{head}\n\n压力压在他身上。\n\n他离开了。"})
+        soft117 = [f for f in d117["findings"] if f.get("term") == "Society"]
+        assert soft117 and soft117[0]["level"] == "warn" and soft117[0].get("soft"), d117
+        if expect == "accepted":
+            assert d117["accepted"] is True, d117
+        else:
+            assert d117["accepted"] is False, d117
+            hard117 = [f for f in d117["findings"] if f.get("term") == "Bernard"]
+            assert hard117 and hard117[0]["level"] == "error", d117
+    print("PASS R117 a kind='other' entry warns, a person refuses")
+
+    # R118: a rendering that reads like a footnote ("分装（倾注入架）") is flagged
+    # before it becomes a contract the whole book has to obey. Whether a rendering
+    # is merely longer than the text usually uses ("伽马种姓" vs 伽马) is not
+    # something a machine can call — that is what the audit prompt asks for.
+    j118 = tool("open_job", {"title": "audit-render-form",
+                             "source_text": "Then the Decanting began.\n\nThe room emptied.",
+                             "chunk_chars": 4000})
+    s118 = tool("set_glossary", {"job_id": j118["job_id"], "round": 1,
+                                 "entries": [{"term": "Decanting",
+                                              "rendering": "分装（倾注入架）",
+                                              "kind": "other"}]})
+    forms = [c for c in s118["conflicts"] if c["kind"] == "render_with_note"]
+    assert forms and forms[0]["term"] == "Decanting", s118
+    s118b = tool("set_glossary", {"job_id": j118["job_id"], "round": 2,
+                                  "entries": [{"term": "Decanting", "rendering": "分装"}]})
+    assert not [c for c in s118b["conflicts"] if c["kind"] == "render_with_note"], s118b
+    print("PASS R118 a footnote-shaped rendering is flagged before it is frozen")
+
+    # R119: 福斯特先生 uses the agreed rendering; 珍妮特 does not. An honorific is
+    # Chinese for a name, an extra character is a different name — the checker has
+    # to tell them apart, or every polite book reads as renamed.
+    j119 = tool("open_job", {"title": "name-honorific",
+                             "source_text": "Then Foster spoke to Jenny.\n\n"
+                                            "Foster left and Jenny stayed.",
+                             "chunk_chars": 4000,
+                             "glossary": {"Foster": "福斯特", "Jenny": "珍妮"}})
+    p119 = tool("pull_chunk", {"job_id": j119["job_id"]})
+    d119 = tool("deliver", {"job_id": j119["job_id"], "ticket": p119["ticket"],
+                            "text": "福斯特先生对珍妮特说了话。\n\n福斯特先生走了，珍妮特留下了。"})
+    assert d119.get("accepted") is True, d119
+    c119 = tool("check_consistency", {"job_id": j119["job_id"]})
+    swapped119 = {s["term"] for s in c119["swapped"]}
+    assert "Jenny" in swapped119 and "Foster" not in swapped119, c119["swapped"]
+    print("PASS R119 福斯特先生 is the rendering, 珍妮特 is a different name")
 
     proc.terminate()
 
