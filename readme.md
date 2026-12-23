@@ -74,7 +74,7 @@ Switch books with use_job(<title>). Do not explain. Do not write scripts.
 | `export_job` | Export md/txt and report holes, QC flags and glossary drift |
 | `retry_deferred` | Put deferred chunks back in the queue |
 | `rechunk` | Change the chunk size of the untranslated tail; earlier translations kept, source verified byte-identical |
-| `add_glossary` | Add or override a term; a rendering that contradicts the account-wide table is refused and the one in force is returned |
+| `add_glossary` | Add or override a term; a rendering that contradicts the account-wide table is refused and the one in force is returned. One word, two things: pass `senses=[{rendering, note}, …]` |
 | `remember_glossary` | Promote a job's terms into `glossary.json`, optionally rewriting a name series-wide (`overrides={"Arron":"亚伦"}`) |
 | `glossary_lookup` | The dictionary: renderings for a given text, or the whole table (first 300) |
 
@@ -86,6 +86,7 @@ An unknown job returns `{"ok": false, "error": "job not found: …"}` instead of
 
 - **It wins.** `open_job` merges `glossary_from`, then the terms you passed, then this table — last one takes precedence, and `glossary_overridden_by_global` names what was overruled.
 - **Resumes re-apply it**, so editing the file does not mean reopening the book.
+- **One word, several senses**: `Rolls-Royce` is 劳斯莱斯 on a car and 罗尔斯·罗伊斯 on an engine. Give the term `senses`, each spelling with a one-line note; QC accepts any of them, complains only when none appears, and the server never guesses which sense a paragraph meant.
 - **`add_glossary` refuses** a rendering that disagrees and returns the one in force; change it for the whole series with `remember_glossary(overrides={…})`.
 - **`job_only=true` shadows it** for one book (`Ram` → 公羊 here, → 拉姆 elsewhere). A shadow is book state and is never promoted.
 - **Nobody fills it in.** The server learns names by counting: a rendering repeats exactly as often as the original, so `Marlow` → 马洛 is picked up from the first delivered chunk. On export, names that held up are folded into `glossary.json` (`glossary_promoted`); clashing or drifting ones wait for `remember_glossary`.
@@ -145,7 +146,7 @@ A long context makes the model do four jobs at once: read the history, guess whe
 ## Development
 
 ```bash
-python smoke_test.py   # stdio handshake + main flow + 106 regressions (R1-R106)
+python smoke_test.py   # stdio handshake + main flow + 110 regressions (R1-R110)
 ```
 
 Files: `server.py`, `smoke_test.py`, `pyproject.toml`, `LICENSE`, `readme-zh.md`.

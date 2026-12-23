@@ -1870,6 +1870,132 @@ def main():
     assert got106 and got106[0]["words"] == ["MIX"] and got106[0]["paras"] == [0], got106
     print("PASS R106 the stray report uses the source, like QC does")
 
+    # R107: a model that leaks its own tool markup into the prose still lands
+    # clean — the tags are protocol, not untranslated English to be "translated".
+    assert srv._strip_protocol(
+        "<tool_call>\n<function=deliver=ticket=t000.abcd text=译文第一段。")[0] == "译文第一段。"
+    kept107, n107 = srv._strip_protocol("正文一段。\n\n<parameter=text>\n正文二段。")
+    assert n107 == 1 and "parameter" not in kept107 and "正文二段。" in kept107, (kept107, n107)
+    j107 = tool("open_job", {"title": "markup-leak",
+                             "source_text": "The Director opened the door and walked into the room.",
+                             "chunk_chars": 4000})
+    p107 = tool("pull_chunk", {"job_id": j107["job_id"]})
+    d107 = tool("deliver", {"ticket": p107["ticket"],
+                            "text": "<tool_call>\n<function=deliver=ticket=t000.abcd text="
+                                    "主任推开门，走进了房间。"})
+    assert d107.get("accepted") is True and d107.get("status") == "ok", d107
+    print("PASS R107 leaked tool markup is stripped instead of translated")
+
+    # R108: a name pairs with a rendering by being in the same paragraph, not by
+    # having the same count. Three "Director" and three "怎样" in different
+    # paragraphs is a coincidence; Bernard/伯纳德 in the same ones is a name.
+    def _job108(src, trans):
+        job = {"chunks": [{"index": 0, "source": src, "para_count": len(srv._paragraphs(src)),
+                           "chars": len(src)}],
+               "glossary": {}, "glossary_origin": {}, "glossary_seen": {},
+               "target_lang": "zh-CN"}
+        srv._learn_names(job, 0, trans)
+        return job["glossary"]
+    src108 = ("The Director walked in.\n\nThe Director spoke again.\n\nThe Director left.")
+    tr108 = "他走了进来。\n\n伯纳德等着，怎样呢？怎样？怎样？\n\n他走了。"
+    assert not srv._co_occurs(src108, tr108, "Director", "怎样")
+    g108 = _job108(src108, tr108)
+    assert "Director" not in g108, g108
+    g108b = _job108("Bernard waited by the door while the others talked.\n\n"
+                    "Then Bernard nodded and said nothing at all.\n\n"
+                    "Bernard left the room before anyone could answer him.",
+                    "伯纳德在门边等着，其他人一直在说话。\n\n"
+                    "然后伯纳德点了点头，什么也没说。\n\n"
+                    "伯纳德在任何人回答之前就离开了房间。")
+    assert g108b.get("Bernard") == "伯纳德", g108b
+    print("PASS R108 a name is learned from co-occurrence, not from a count match")
+
+    # R109: a rendering another book taught the account glossary holds a new book
+    # at warn level, never a refusal, until this book uses it in two chunks. The
+    # book that inherits "Ranger" must be free to call the man something else.
+    gfile109 = Path(TMP) / "state" / "glossary.json"
+    gfile109.write_text(json.dumps(
+        {"terms": {"Ranger": "护林员"}, "auto": ["Ranger"],
+         "updated_at": "2026-01-01T00:00:00"}, ensure_ascii=False), encoding="utf-8")
+    j109 = tool("open_job", {"title": "inherited-soft", "chunk_chars": 4000,
+                             "source_text": "The Ranger walked the ridge. "
+                                            "The Ranger lit a fire by the creek."})
+    p109 = tool("pull_chunk", {"job_id": j109["job_id"]})
+    d109 = tool("deliver", {"ticket": p109["ticket"],
+                            "text": "那个巡林人沿着山脊走。那个巡林人在溪边点起了火。"})
+    assert d109["accepted"] is True, d109
+    assert d109["status"] == "warn", d109
+    assert any(f.get("term") == "Ranger" and f.get("soft")
+               for f in d109["findings"]), d109
+
+    # ... and once the book has said it twice, the book's spelling is the hard one
+    j109b = tool("open_job", {
+        "title": "inherited-hard", "chunk_chars": 100,
+        "source_text": "The Ranger walked the ridge alone that morning, counting the trees "
+                       "he had marked the summer before, and the wind kept pulling at his hat.\n\n"
+                       "The Ranger lit a fire by the creek and sat watching the smoke climb "
+                       "through the pines, thinking about the long walk back to the station.\n\n"
+                       "The Ranger slept under the pines with his boots on, and woke before dawn "
+                       "to the sound of something moving in the brush behind the camp."})
+    seen109 = []
+    for _ in range(2):
+        p109b = tool("pull_chunk", {"job_id": j109b["job_id"]})
+        seen109.append(tool("deliver", {"ticket": p109b["ticket"],
+                                        "text": "护林员那天早上独自沿着山脊走，数着他夏天标记过的树，"
+                                                "风一直扯着他帽子的帽檐。"}))
+    assert all(d["accepted"] for d in seen109), seen109
+    p109c = tool("pull_chunk", {"job_id": j109b["job_id"]})
+    d109c = tool("deliver", {"ticket": p109c["ticket"],
+                             "text": "那个巡林人穿着靴子睡在松树下，天亮前被营地后面"
+                                     "灌木丛里什么东西的动静吵醒了。"})
+    assert d109c["accepted"] is False, d109c
+    assert any(f.get("kind") == "glossary_miss" and f.get("level") == "error"
+               for f in d109c["findings"]), d109c
+    print("PASS R109 an inherited rendering warns a new book, and hardens once it agrees")
+
+    # R110: one term, several senses. "Rolls-Royce" is 劳斯莱斯 on a car and
+    # 罗尔斯·罗伊斯 on an aero engine; both are right somewhere in the book, so
+    # neither counts as drift and neither is rewritten — only a chunk that uses
+    # none of them is refused, and then the model is the one who chooses.
+    j110 = tool("open_job", {"title": "senses", "chunk_chars": 100,
+                             "source_text":
+        "The Rolls-Royce stood at the kerb with its long bonnet shining in the rain, "
+        "and the driver held the door for a woman in a grey coat.\n\n"
+        "The Rolls-Royce engines on the far wing were being changed that week, and the "
+        "crew had been waiting since dawn for the crane to arrive.\n\n"
+        "The manager would not say which Rolls-Royce he had meant, so the argument "
+        "went on until the lights were switched off for the night."})
+    add110 = tool("add_glossary", {"job_id": j110["job_id"],
+                                   "pairs": {"Rolls-Royce": "劳斯莱斯"},
+                                   "senses": {"Rolls-Royce": [
+                                       {"rendering": "劳斯莱斯", "note": "汽车品牌"},
+                                       {"rendering": "罗尔斯·罗伊斯", "note": "航空发动机"}]}})
+    assert add110.get("ok"), add110
+    p110 = tool("pull_chunk", {"job_id": j110["job_id"]})
+    assert p110.get("ambiguous", {}).get("Rolls-Royce"), p110
+    d110 = tool("deliver", {"ticket": p110["ticket"],
+                            "text": "那台罗尔斯·罗伊斯停靠在路边，长长的引擎盖在雨里发亮，"
+                                    "司机为一位穿灰色大衣的女士扶着车门。"})
+    assert d110.get("accepted") and d110.get("status") == "ok", d110
+    cons110 = tool("check_consistency", {"job_id": j110["job_id"]})
+    assert not [d for d in cons110.get("drift") or []
+                if d.get("term") == "Rolls-Royce"], cons110
+    p110b = tool("pull_chunk", {"job_id": j110["job_id"]})
+    d110b = tool("deliver", {"ticket": p110b["ticket"],
+                             "text": "远侧机翼上的劳斯莱斯发动机那一周正在更换，机组从"
+                                     "天亮起就在等着起重机到场。"})
+    assert d110b.get("accepted") and d110b.get("status") == "ok", d110b
+    p110c = tool("pull_chunk", {"job_id": j110["job_id"]})
+    d110c = tool("deliver", {"ticket": p110c["ticket"],
+                             "text": "经理不肯说指的是哪一个，于是争论一直"
+                                     "持续到夜里关灯。"})
+    assert d110c["accepted"] is False, d110c
+    miss110 = [f for f in d110c["findings"] if f.get("kind") == "glossary_miss"]
+    assert miss110 and miss110[0].get("ambiguous"), d110c
+    assert len(miss110[0]["senses"]) == 2, miss110
+    assert "repaired" not in d110c, d110c
+    print("PASS R110 two senses of one term both pass QC, and the server never picks")
+
     proc.terminate()
 
     print("SMOKE PASS")

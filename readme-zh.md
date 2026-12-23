@@ -74,7 +74,7 @@ finished: true 时把 export.message（两条路径）原样告诉用户。
 | `export_job` | 导出 md/txt，并报告缺口、QC 未过块与术语漂移 |
 | `retry_deferred` | 把延后的块放回队列 |
 | `rechunk` | 给未翻译的尾部换块大小；已有译文保留，源文校验逐字节一致 |
-| `add_glossary` | 补术语；与账户级表冲突的译法会被拒绝并告诉你该用哪个 |
+| `add_glossary` | 补术语；与账户级表冲突的译法会被拒绝并告诉你该用哪个。一个词指两样东西时用 `senses=[{rendering, note}, …]` |
 | `remember_glossary` | 把某个 job 的术语提升为 `glossary.json`，`overrides={"Arron":"亚伦"}` 一次改掉全系列 |
 | `glossary_lookup` | 查字典：给一段文字返回该用的译名，不给则返回全表（前 300 条） |
 
@@ -86,6 +86,7 @@ job 不存在时返回 `{"ok": false, "error": "job not found: …"}`，不抛�
 
 - **优先级最高**：`open_job` 依次合并 `glossary_from`、你传入的表、全局表，最后者覆盖，并在 `glossary_overridden_by_global` 里点名被推翻的译法。
 - **续跑也吃新值**：每次 resume 都重新套一遍全局表，改字典不用重开任务。
+- **一词多义**：`Rolls-Royce` 是车就是劳斯莱斯，是发动机就是罗尔斯·罗伊斯。给这个词挂上 `senses`，每种写法带一句注解；QC 认其中任意一种，一种都没有才算漏译，服务端不会替你猜该用哪种。
 - **各本不许自说自话**：`add_glossary` 遇到不同译法直接拒绝并给出 `using`；要改全系列就用 `remember_glossary(overrides={…})`。
 - **`job_only=true` 只遮蔽这一本**（`Ram` 在这里是公羊，在别处是拉姆）；遮蔽属于单本状态，永远不会被晋升。
 - **这张表不需要人填。** 服务端靠计数认人：译名出现的次数与原名相等，第一块交上来就能把 `Marlow` 对到"马洛"。导出时用稳了的人名并进 `glossary.json`（`glossary_promoted`），有冲突或漂移过的留给 `remember_glossary`。
@@ -145,7 +146,7 @@ job 状态是纯 JSON，故意如此，方便直接打开：Windows 在 `%LOCALA
 ## 开发
 
 ```bash
-python smoke_test.py   # stdio 握手 + 主流程 + 106 条回归（R1–R106）
+python smoke_test.py   # stdio 握手 + 主流程 + 110 条回归（R1–R110）
 ```
 
 文件：`server.py`、`smoke_test.py`、`pyproject.toml`、`LICENSE`、`readme.md`。
