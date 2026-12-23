@@ -2324,6 +2324,9 @@ def patch_chunk(job_id: str, seq: int, para_index: int, text: str) -> dict:
                     "hint": "this edit fails QC (paragraph count, residue or glossary); "
                             "the accepted text was left as it was — try different wording"}
     rec.update({"text": new_text, "status": level, "findings": findings,
+                "accepted": True,   # a patched slot is accepted text too, or a
+                                    # job written before this marker existed would
+                                    # lose the patch to _migrate on the next read
                 "text_sha": _sha(new_text), "patched": True,
                 "at": time.strftime("%Y-%m-%dT%H:%M:%S"),
                 **({"repaired": repaired} if repaired else {})})

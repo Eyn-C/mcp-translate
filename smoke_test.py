@@ -1800,6 +1800,32 @@ def main():
     assert st2["done"] == 0, st2
     print("PASS R102 an accepted slot survives reload; a legacy error slot is cleaned")
 
+    # R103: jobs written before the marker existed must not lose a patch. The
+    # patch is what marks the slot, so a leftover "error" from the patch itself
+    # is safe — this is the exact shape of the books translated so far.
+    src103 = ("The Briggs engine coughed twice before it caught again.\n\n"
+              "The meanwhile sky stayed grey the whole afternoon.")
+    j103 = tool("open_job", {"title": "patch-legacy2", "source_text": src103,
+                             "chunk_chars": 4000})
+    p103 = tool("pull_chunk", {"job_id": j103["job_id"]})
+    assert p103.get("ticket"), (j103, p103)
+    for _ in range(3):
+        tool("deliver", {"ticket": p103["ticket"],
+                         "text": "布里格斯发动机咳嗽了两次 Briggs 才点着。\n\n"
+                                 "与此同时 meanwhile 天空一整个下午都灰着。"})
+    jf103 = Path(TMP) / "state" / "jobs" / f"{j103['job_id']}.json"
+    old103 = json.loads(jf103.read_text(encoding="utf-8"))
+    old103["translations"]["0"].pop("accepted", None)      # pre-marker job file
+    jf103.write_text(json.dumps(old103, ensure_ascii=False), encoding="utf-8")
+    q103 = tool("patch_chunk", {"job_id": j103["job_id"], "seq": 0, "para_index": 0,
+                                "text": "布里格斯发动机咳嗽了两次才点着。"})
+    assert q103.get("status") == "error", q103
+    st103 = tool("job_status", {"job_id": j103["job_id"]})
+    assert st103["done"] == 1 and not st103["missing"], st103
+    slot = json.loads(jf103.read_text(encoding="utf-8"))["translations"]["0"]
+    assert "Briggs" not in slot["text"] and slot.get("patched") is True, slot
+    print("PASS R103 a patch on a pre-marker job survives the next read")
+
     proc.terminate()
 
     print("SMOKE PASS")
