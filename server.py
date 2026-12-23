@@ -1502,6 +1502,7 @@ def _accept(job: dict, seq, text: str, level: str, findings: list[dict],
     _note_attempt(job, seq, level, findings, secs)
     job["translations"][str(seq)] = {
         "text": text, "status": level, "findings": findings, "attempts": n,
+        "accepted": True,
         "verified": verified, "chunk_sha": _sha(job["chunks"][seq]["source"]),
         "text_sha": _sha(text), "frame": frame or _frame(job, seq),
         "at": time.strftime("%Y-%m-%dT%H:%M:%S"),
@@ -1523,6 +1524,12 @@ def _migrate(job: dict) -> bool:
     changed = False
     for seq, rec in list((job.get("translations") or {}).items()):
         if not isinstance(rec, dict) or rec.get("status") != "error":
+            continue
+        if rec.get("accepted"):
+            # A slot written by this version is never legacy debris, even when it
+            # still carries error-level findings: "accepted but flagged" is a real
+            # state (third-try force, or a patch that fixed one paragraph of two).
+            # Deleting it made a kept chunk look untranslated on the next read.
             continue
         text = str(rec.get("text") or "")
         tries = max(int(rec.get("attempts", 1) or 1), _tries(job, seq))
@@ -2103,7 +2110,7 @@ def submit_translation(job_id: str, chunk_index: int = -1, text: str = "",
                         "again and translate the chunk it returns"}
 
     prev = job["translations"].get(str(chunk_index)) or {}
-    if prev.get("status") in ("ok", "warn"):
+    if prev.get("status") in ("ok", "warn") or prev.get("accepted"):
         # checked before QC on purpose: repairing an accepted slot's text could
         # record aliases on behalf of a delivery that will not be stored anyway
         nxt = _cursor(job)
@@ -2198,7 +2205,7 @@ def submit_frames(job_id: str, frames: list) -> dict:
             rejected.append({"seq": seq, "error": "text is empty"})
             continue
         prev = job["translations"].get(str(seq)) or {}
-        if prev.get("status") in ("ok", "warn"):
+        if prev.get("status") in ("ok", "warn") or prev.get("accepted"):
             rejected.append({"seq": seq, "error": "already_accepted",
                              "status": prev.get("status")})
             continue
@@ -2293,19 +2300,29 @@ def patch_chunk(job_id: str, seq: int, para_index: int, text: str) -> dict:
                 "paragraphs": len(paras)}
     paras[para_index] = str(text).strip()
     new_text = "\n\n".join(paras)
-    new_text, findings, repaired = _qc_with_repair(
-        job, seq, _paragraphs(job["chunks"][seq]["source"]), new_text,
-        _soft_terms(job))
+    src_paras = _paragraphs(job["chunks"][seq]["source"])
+    soft = _soft_terms(job)
+    new_text, findings, repaired = _qc_with_repair(job, seq, src_paras, new_text, soft)
     level = "error" if any(f["level"] == "error" for f in findings) else (
         "warn" if findings else "ok")
     if level == "error":
         # A patch that fails QC would put error-level text back into a slot that
         # currently holds accepted text — exactly the state the slot rules forbid.
-        # Refuse it and leave the accepted paragraph untouched.
-        return {"ok": False, "error": "patch_rejected", "seq": seq,
-                "para_index": para_index, "status": level, "findings": findings,
-                "hint": "this edit fails QC (paragraph count, residue or glossary); "
-                        "the accepted text was left as it was — try different wording"}
+        # The exception is a chunk that is already flagged: residue often sits in
+        # two paragraphs, and the hint tells the model to patch them one at a
+        # time, so a patch that strictly reduces the errors has to be allowed or
+        # the advice is unusable on the very chunks that need it.
+        before = _qc(src_paras, rec["text"], job.get("glossary") or {},
+                     job["target_lang"], soft, _permitted(job))
+        was_flagged = rec.get("status") != "ok" or \
+            any(f["level"] == "error" for f in (rec.get("findings") or []))
+        errors_before = sum(1 for f in before if f["level"] == "error")
+        errors_after = sum(1 for f in findings if f["level"] == "error")
+        if not was_flagged or errors_after > errors_before:
+            return {"ok": False, "error": "patch_rejected", "seq": seq,
+                    "para_index": para_index, "status": level, "findings": findings,
+                    "hint": "this edit fails QC (paragraph count, residue or glossary); "
+                            "the accepted text was left as it was — try different wording"}
     rec.update({"text": new_text, "status": level, "findings": findings,
                 "text_sha": _sha(new_text), "patched": True,
                 "at": time.strftime("%Y-%m-%dT%H:%M:%S"),
@@ -3029,7 +3046,7 @@ def deliver(job_id: str = "", ticket: str = "", text: str = "",
     total = len(job["chunks"])
     chunk = job["chunks"][seq]
     prev = job["translations"].get(str(seq)) or {}
-    if prev.get("status") in ("ok", "warn"):
+    if prev.get("status") in ("ok", "warn") or prev.get("accepted"):
         # An accepted slot is final for deliver. Overwriting it is exactly how a
         # real book's chunk 3 ended up holding a translation of chunk 4: one good
         # delivery, then a retry on the same ticket replaced it with the wrong

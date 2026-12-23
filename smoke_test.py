@@ -1745,6 +1745,61 @@ def main():
     assert srv._stray_latin("第三章 III", set(), "chapter III") == []
     print("PASS R100 a URL, a numeral and a latin rendering are kept")
 
+    # R101: residue usually sits in more than one paragraph of the same chunk, so
+    # the "patch one paragraph" hint has to work on a chunk that is already
+    # flagged — otherwise the first fix is refused because the second is still
+    # there. A patch may keep the errors level, never raise it.
+    src101 = ("The Briggs engine coughed twice before it caught.\n\n"
+              "The meanwhile sky stayed grey all afternoon.")
+    j101 = tool("open_job", {"title": "patch-flagged", "source_text": src101,
+                             "chunk_chars": 4000})
+    p101 = tool("pull_chunk", {"job_id": j101["job_id"]})
+    dirty = "布里格斯发动机咳嗽了两次 Briggs 才点着。\n\n与此同时 meanwhile 天空一整个下午都灰着。"
+    for _ in range(3):                      # forced acceptance keeps the residue
+        d101 = tool("deliver", {"ticket": p101["ticket"], "text": dirty})
+    assert d101.get("accepted") is True and d101.get("forced") is True, d101
+    seq101 = p101.get("done", 0)            # the chunk this ticket belongs to
+    import glob as _g
+    p1 = tool("patch_chunk", {"job_id": j101["job_id"], "seq": seq101,
+                              "para_index": 0,
+                              "text": "布里格斯发动机咳嗽了两次才点着。"})
+    assert p1.get("ok") is True and p1.get("status") == "error", p1
+    p2 = tool("patch_chunk", {"job_id": j101["job_id"], "seq": seq101,
+                              "para_index": 1,
+                              "text": "与此同时，天空一整个下午都灰着。"})
+    assert p2.get("ok") is True and p2.get("status") == "ok", p2
+    # a clean chunk still refuses a patch that puts latin back in
+    p3 = raw("patch_chunk", {"job_id": j101["job_id"], "seq": seq101,
+                             "para_index": 0, "text": "布里格斯发动机咳嗽了两次 Briggs。"})
+    assert p3.get("ok") is False and p3.get("error") == "patch_rejected", p3
+    print("PASS R101 a flagged chunk can be patched one paragraph at a time")
+
+    # R102: loading a job must never eat an accepted chunk. `_migrate` still
+    # cleans a legacy error slot (the shape older versions left behind), but a
+    # slot this version accepted carries a marker and survives even when it is
+    # kept at error level — otherwise a chunk that was accepted with residue
+    # looked untranslated on the next read and got translated all over again.
+    src102 = "The Briggs engine coughed twice before it caught."
+    j102 = tool("open_job", {"title": "patch-legacy", "source_text": src102,
+                             "chunk_chars": 4000})
+    p102 = tool("pull_chunk", {"job_id": j102["job_id"]})
+    for _ in range(3):                      # forced acceptance stores dirty text
+        d102 = tool("deliver", {"ticket": p102["ticket"],
+                                "text": "布里格斯发动机咳嗽了两次 Briggs 才点着。"})
+    assert d102.get("forced") is True, d102
+    jf102 = Path(TMP) / "state" / "jobs" / f"{j102['job_id']}.json"
+    saved = json.loads(jf102.read_text(encoding="utf-8"))
+    assert saved["translations"]["0"].get("accepted") is True, saved["translations"]
+    st = tool("job_status", {"job_id": j102["job_id"]})
+    assert st["done"] == 1 and not st["missing"], st
+    legacy = json.loads(json.dumps(saved))
+    legacy["translations"]["0"].pop("accepted")
+    legacy["translations"]["0"]["status"] = "error"
+    jf102.write_text(json.dumps(legacy, ensure_ascii=False), encoding="utf-8")
+    st2 = tool("job_status", {"job_id": j102["job_id"]})
+    assert st2["done"] == 0, st2
+    print("PASS R102 an accepted slot survives reload; a legacy error slot is cleaned")
+
     proc.terminate()
 
     print("SMOKE PASS")

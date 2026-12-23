@@ -145,7 +145,7 @@ A long context makes the model do four jobs at once: read the history, guess whe
 ## Development
 
 ```bash
-python smoke_test.py   # stdio handshake + main flow + 100 regressions (R1-R100)
+python smoke_test.py   # stdio handshake + main flow + 102 regressions (R1-R102)
 ```
 
 Files: `server.py`, `smoke_test.py`, `pyproject.toml`, `LICENSE`, `readme-zh.md`.
