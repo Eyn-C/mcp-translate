@@ -71,7 +71,7 @@ finished: true 时把 export.message（两条路径）原样告诉用户。
 | `job_status` | 进度、缺口、逐块 QC、延后块、`finished` 与 `clean` |
 | `list_jobs` | 所有 job 的 id、标题与进度 |
 | `check_consistency` | 跨块审计某个术语，包括"提交时间早于术语加入"的块 |
-| `export_job` | 导出 md/txt，并报告缺口、QC 未过块与术语漂移 |
+| `export_job` | 导出 md/txt：文末给判定与勘误附录，并报告缺口、QC 未过块与术语漂移 |
 | `retry_deferred` | 把延后的块放回队列 |
 | `rechunk` | 给未翻译的尾部换块大小；已有译文保留，源文校验逐字节一致 |
 | `add_glossary` | 补术语；与账户级表冲突的译法会被拒绝并告诉你该用哪个。一个词指两样东西时用 `senses=[{rendering, note}, …]` |
@@ -124,7 +124,7 @@ error 级**不落盘**：被拒的译文丢掉（只留 kinds、字数、sha 和
 
 job 状态是纯 JSON，故意如此，方便直接打开：Windows 在 `%LOCALAPPDATA%\mcp-translate\jobs`，macOS 在 `~/Library/Application Support/mcp-translate/jobs`，Linux 在 `$XDG_DATA_HOME/mcp-translate/jobs`（`~/.local/share`）。
 
-导出落在**当前系统真正用的那个「文档」目录**下的 `Translations`：Windows 读 shell 的已知文件夹（文档重定向到 `E:\My Documents` 也跟着走），macOS 用 `~/Documents`，Linux 先读 `user-dirs.dirs` 里的 `XDG_DOCUMENTS_DIR`，没有就退 `~/Documents`、再退 `~`。跑完的书写两份——`{job}-export.md`（带质检头）和 `{job}-export.txt`（纯译文）；`export.message` 里是两条完整绝对路径、各占一行，两条都能点开。位置用 `MCP_TRANSLATE_EXPORTS` 覆盖，状态根目录用 `MCP_TRANSLATE_HOME`。
+导出落在**当前系统真正用的那个「文档」目录**下的 `Translations`：Windows 读 shell 的已知文件夹（文档重定向到 `E:\My Documents` 也跟着走），macOS 用 `~/Documents`，Linux 先读 `user-dirs.dirs` 里的 `XDG_DOCUMENTS_DIR`，没有就退 `~/Documents`、再退 `~`。跑完的书写两份——`{job}-export.md`（文末带校验附录：判定、阈值、可检索的勘误线索）和 `{job}-export.txt`（纯译文）；`export.message` 里是两条完整绝对路径、各占一行，两条都能点开。位置用 `MCP_TRANSLATE_EXPORTS` 覆盖，状态根目录用 `MCP_TRANSLATE_HOME`。
 
 ## 把客户端上下文关到最小（强烈建议）
 
@@ -146,7 +146,7 @@ job 状态是纯 JSON，故意如此，方便直接打开：Windows 在 `%LOCALA
 ## 开发
 
 ```bash
-python smoke_test.py   # stdio 握手 + 主流程 + 111 条回归（R1–R111）
+python smoke_test.py   # stdio 握手 + 主流程 + 113 条回归（R1–R113）
 ```
 
 文件：`server.py`、`smoke_test.py`、`pyproject.toml`、`LICENSE`、`readme.md`。

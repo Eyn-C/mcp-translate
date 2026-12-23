@@ -71,7 +71,7 @@ Switch books with use_job(<title>). Do not explain. Do not write scripts.
 | `job_status` | Progress, holes, per-chunk QC, deferrals, `finished` and `clean` |
 | `list_jobs` | Every job with id, title and progress |
 | `check_consistency` | Audit one term across all chunks, including chunks submitted before the term existed |
-| `export_job` | Export md/txt and report holes, QC flags and glossary drift |
+| `export_job` | Export md/txt: verdict + errata appendix, holes, QC flags and glossary drift |
 | `retry_deferred` | Put deferred chunks back in the queue |
 | `rechunk` | Change the chunk size of the untranslated tail; earlier translations kept, source verified byte-identical |
 | `add_glossary` | Add or override a term; a rendering that contradicts the account-wide table is refused and the one in force is returned. One word, two things: pass `senses=[{rendering, note}, …]` |
@@ -124,7 +124,7 @@ An error stores nothing — the refused text is dropped (kinds, size, sha and a 
 
 Jobs are plain JSON on purpose: `%LOCALAPPDATA%\mcp-translate\jobs` on Windows, `~/Library/Application Support/mcp-translate/jobs` on macOS, `$XDG_DATA_HOME/mcp-translate/jobs` (`~/.local/share`) on Linux.
 
-Exports go to the documents folder **that platform actually uses**, plus `Translations`: Windows reads the shell's known folder (a redirected `E:\My Documents` is honoured), macOS uses `~/Documents`, Linux follows `XDG_DOCUMENTS_DIR` from `user-dirs.dirs` and falls back to `~/Documents`, then `~`. A finished book is written twice — `{job}-export.md` with a QC header, `{job}-export.txt` with only the translation — and `export.message` carries both absolute paths, one per line, so both reach the user clickable. Override with `MCP_TRANSLATE_EXPORTS` and `MCP_TRANSLATE_HOME`.
+Exports go to the documents folder **that platform actually uses**, plus `Translations`: Windows reads the shell's known folder (a redirected `E:\My Documents` is honoured), macOS uses `~/Documents`, Linux follows `XDG_DOCUMENTS_DIR` from `user-dirs.dirs` and falls back to `~/Documents`, then `~`. A finished book is written twice — `{job}-export.md` ending in a QC appendix (verdict, thresholds, searchable leads), `{job}-export.txt` with only the translation — and `export.message` carries both absolute paths, one per line, so both reach the user clickable. Override with `MCP_TRANSLATE_EXPORTS` and `MCP_TRANSLATE_HOME`.
 
 ## Shrink the client context (strongly recommended)
 
@@ -146,7 +146,7 @@ A long context makes the model do four jobs at once: read the history, guess whe
 ## Development
 
 ```bash
-python smoke_test.py   # stdio handshake + main flow + 111 regressions (R1-R111)
+python smoke_test.py   # stdio handshake + main flow + 113 regressions (R1-R113)
 ```
 
 Files: `server.py`, `smoke_test.py`, `pyproject.toml`, `LICENSE`, `readme-zh.md`.

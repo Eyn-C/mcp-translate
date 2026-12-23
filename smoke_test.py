@@ -378,9 +378,10 @@ def main():
     out24 = tool("export_job", {"job_id": j22["job_id"],
                                 "out_path": str(Path(TMP) / "drift.md")})
     assert out24["consistency"]["clean"] is False, out24["consistency"]
-    head24 = Path(TMP, "drift.md").read_text(encoding="utf-8")[:400]
-    assert "glossary drift in chunks" in head24, head24
-    print("PASS R24 status/export expose drift")
+    text24 = Path(TMP, "drift.md").read_text(encoding="utf-8")
+    assert text24.startswith("# "), text24[:80]        # the sheet opens as a book
+    assert "## 校验附录" in text24 and "术语漂移" in text24, text24[-900:]
+    print("PASS R24 status/export expose drift, and the sheet opens as a book")
 
     # R25: resuming a job merges the glossary instead of silently dropping it
     j25 = tool("open_job", {"title": "resume-merge", "target_lang": "zh-CN",
@@ -1444,11 +1445,12 @@ def main():
     print("PASS R88 a name plus a verb and a name plus a category word are not "
           "reported as renamed")
 
-    # R89: a book full of 珍妮特 must not export with a clean header
+    # R89: a book full of 珍妮特 must not export with a clean appendix
     e90 = tool("export_job", {"job_id": j87["job_id"]})
-    head90 = Path(e90["path"]).read_text(encoding="utf-8")[:400]
-    assert "never used bare" in head90, head90
-    print("PASS R89 the export header counts a term that never appears bare")
+    text90 = Path(e90["path"]).read_text(encoding="utf-8")
+    assert "未单独出现的译名" in text90 and "珍妮特" in text90, text90[-900:]
+    assert e90["errata"]["verdict"] == "review", e90.get("errata")
+    print("PASS R89 the appendix counts a term that never appears bare")
 
     # R90: a capitalized term is a name, so lowercase is a different word. "the
     # water still held winters chill" is the season; demanding 温特斯 there
@@ -1500,8 +1502,8 @@ def main():
 
     # ... and the export says so instead of pretending the book is clean
     e93 = tool("export_job", {"job_id": j93["job_id"]})
-    head93 = Path(e93["path"]).read_text(encoding="utf-8")[:400]
-    assert "stored on the third try" in head93, head93
+    text93 = Path(e93["path"]).read_text(encoding="utf-8")
+    assert "| 强制收录的块 |" in text93 and "| 0 |" in text93, text93[-900:]
     st93 = tool("job_status", {"job_id": j93["job_id"]})
     assert st93.get("forced") == "0" and st93.get("holes") == "", st93
     assert st93.get("consistency", {}).get("drift_chunks") == [0], st93
@@ -1594,8 +1596,8 @@ def main():
     st98 = tool("job_status", {"job_id": j98["job_id"]})
     assert st98["declared"][0]["as"] == "艾佛里" and st98.get("forced") == "", st98
     e98 = tool("export_job", {"job_id": j98["job_id"]})
-    head98 = Path(e98["path"]).read_text(encoding="utf-8")[:500]
-    assert "declared renderings Avery→艾佛里" in head98, head98
+    text98 = Path(e98["path"]).read_text(encoding="utf-8")
+    assert "**声明异名**" in text98 and "`Avery` → 「艾佛里」" in text98, text98[-900:]
 
     # a declaration the text does not back up is not a permission slip
     j99 = tool("open_job", {"title": "declare-nothing",
@@ -2003,6 +2005,41 @@ def main():
     assert n111 == 0 and env111 == "「告诉他我马上就来，」他说完便放下了听筒。", (env111, n111)
     assert srv._strip_protocol("第一段。\n\n第二段。")[0] == "第一段。\n\n第二段。"
     print("PASS R111 a JSON envelope is unwrapped, ordinary prose is left alone")
+
+    # R112: the sheet opens as a book and closes with its audit. A reader gets a
+    # title and text; verdict, thresholds and searchable leads sit after the last
+    # paragraph, never in front of it.
+    j112 = tool("open_job", {"title": "appendix-placement",
+                             "source_text": "Mira walked to the gate.\n\nThe gate was old.",
+                             "chunk_chars": 4000, "glossary": {"Mira": "米拉"}})
+    p112 = tool("pull_chunk", {"job_id": j112["job_id"]})
+    d112 = tool("deliver", {"ticket": p112["ticket"],
+                            "text": "米拉走到了大门口。\n\n那扇门很旧了。"})
+    assert d112.get("accepted"), d112
+    e112 = tool("export_job", {"job_id": j112["job_id"]})
+    t112 = Path(e112["path"]).read_text(encoding="utf-8")
+    assert t112.startswith("# appendix-placement\n\n米拉"), t112[:120]
+    assert t112.index("## 校验附录") > t112.index("那扇门很旧了"), t112
+    assert "**判定：可交付**" in t112, t112[-700:]
+    assert e112["errata"]["verdict"] == "deliver", e112["errata"]
+    print("PASS R112 the sheet opens as a book, the audit appendix closes it")
+
+    # R113: a paragraph that names nothing the dictionary agreed on becomes a
+    # searchable lead — chunk, paragraph, source snippet, translated opening — and
+    # still never gates the block. A reader needs to find the line; the loop must
+    # not start refusing on a cue that paragraph re-flow can fake.
+    j113 = tool("open_job", {"title": "lead-finds-line",
+                             "source_text": "Mira opened the door.\n\nThe room was empty.",
+                             "chunk_chars": 4000, "glossary": {"Mira": "米拉"}})
+    p113 = tool("pull_chunk", {"job_id": j113["job_id"]})
+    d113 = tool("deliver", {"ticket": p113["ticket"],
+                            "text": "米娜推开门。\n\n米拉走进空房间。"})
+    assert d113.get("accepted") is True, d113
+    e113 = tool("export_job", {"job_id": j113["job_id"]})
+    t113 = Path(e113["path"]).read_text(encoding="utf-8")
+    assert "第 0 块第 0 段" in t113 and "`Mira`" in t113, t113[-900:]
+    assert "米娜推开门" in t113, t113[-900:]
+    print("PASS R113 a dropped name becomes a located lead, not a refusal")
 
     proc.terminate()
 

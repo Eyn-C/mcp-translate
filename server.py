@@ -2696,6 +2696,176 @@ def _compact(nums: list[int], limit: int = 4) -> str:
     return ", ".join(runs)
 
 
+def _para_leads(job: dict, limit: int = 200) -> list[dict]:
+    """Paragraphs that carry a dictionary term in the source and none of its
+    agreed renderings in the translation.
+
+    Advisory only — it is never a verdict, for two measured reasons: a model that
+    re-flows paragraph boundaries (routine when the source came out of a PDF)
+    shifts every index after the split, and Chinese drops a name for 他 where
+    English repeats it. On a 12-block replay the index rule alone produced 19
+    re-flow artifacts and 44 pronoun paragraphs, so the deliver loop must not
+    gate on it. What it is good at is *finding the line*: source snippet plus the
+    opening of the translated paragraph is enough for a reader to look."""
+    out: list[dict] = []
+    glossary = job.get("glossary") or {}
+    if not glossary:
+        return out
+    renderings = {str(v) for v in glossary.values()}
+    aliases = _permitted(job)
+    senses_map = job.get("glossary_senses") or {}
+    for term, tgt in glossary.items():
+        cand = [str(tgt)] + list(aliases.get(term) or [])
+        cand += [str(s.get("rendering") or "") for s in _senses(senses_map, term) or []]
+        cand = [c for c in cand if c]
+        if not cand:
+            continue
+        for seq in _submitted(job):
+            rec = job["translations"][str(seq)]
+            src_paras = _paragraphs(job["chunks"][seq]["source"])
+            if not any(_mentions(p, term) for p in src_paras):
+                continue
+            if _nested_only("\n".join(src_paras), term, glossary):
+                continue
+            tr_paras = _paragraphs(rec.get("text") or "")
+            if len(tr_paras) != len(src_paras):
+                continue          # indices carry no meaning once the flow shifted
+            for i, sp in enumerate(src_paras):
+                if not _mentions(sp, term) or i >= len(tr_paras):
+                    continue
+                tp = tr_paras[i]
+                if any(_term_rendered(tp, term, c, renderings) for c in cand):
+                    continue
+                m = re.search(r".{0,24}" + re.escape(term) + r".{0,24}", sp)
+                out.append({
+                    "chunk": seq, "para": i, "term": term,
+                    "expected": str(tgt),
+                    "source": (m.group(0) if m else sp[:50]).replace("\n", " ").strip(),
+                    "actual": tp[:60].replace("\n", " ").strip(),
+                })
+                if len(out) >= limit:
+                    return out
+    return out
+
+
+def _errata(job: dict) -> dict:
+    """Machine verdict for the finished sheet, plus the leads a reader needs.
+
+    Thresholds are the values actually used, not defaults: two runs of the same
+    book with different strictness must stay comparable on paper."""
+    total = len(job["chunks"])
+    missing = [i for i in range(total) if str(i) not in job["translations"]]
+    holes = _compact(sorted(set(missing) | set(_deferred(job))))
+    forced = [i for i in _submitted(job) if job["translations"][str(i)].get("forced")]
+    cons = _consistency(job)
+    leads = _para_leads(job)
+    stray = cons.get("stray_chunks") or []
+    swapped = cons.get("swapped") or []
+    drift_terms = cons.get("drift_terms") or 0
+    drift_chunks = cons.get("drift_chunks") or []
+    forced_cap = max(1, int(total * 0.05))
+    checks = [
+        {"item": "空洞（无译文的块）", "measured": holes or "0",
+         "threshold": "= 0", "ok": not holes},
+        {"item": "强制收录的块", "measured": _compact(forced) or "0",
+         "threshold": f"≤ 5%（{forced_cap} 块）", "ok": len(forced) <= forced_cap},
+        {"item": "同人异名（术语漂移）",
+         "measured": f"{drift_terms} 词 / {len(drift_chunks)} 块" if drift_terms else "0",
+         "threshold": "≤ 3 词", "ok": drift_terms <= 3},
+        {"item": "未单独出现的译名",
+         "measured": f"{len(swapped)} 词" if swapped else "0",
+         "threshold": "= 0", "ok": not swapped},
+        {"item": "中文段落内的真英文",
+         "measured": f"{len(stray)} 块" if stray else "0",
+         "threshold": "= 0", "ok": not stray},
+        {"item": "段落级线索（只提示，不判定）",
+         "measured": f"{len(leads)} 处", "threshold": "—", "ok": True},
+    ]
+    if holes:
+        verdict, word = "reject", "不可交付"
+    elif any(not c["ok"] for c in checks):
+        verdict, word = "review", "需复核"
+    else:
+        verdict, word = "deliver", "可交付"
+    return {"verdict": verdict, "word": word, "checks": checks, "leads": leads,
+            "cons": cons, "holes": holes, "forced": forced,
+            "exported": len(_submitted(job)), "total": total}
+
+
+def _errata_md(job: dict, e: dict | None = None) -> str:
+    """The appendix that closes the sheet: verdict, then leads, then a JSON block
+    for cross-book statistics. It lives at the end on purpose — opening a book
+    should show a book, not a health report."""
+    e = e or _errata(job)
+    rows = ["| 检查项 | 实测 | 阈值 | 判定 |", "|---|---|---|---|"]
+    for c in e["checks"]:
+        rows.append(f"| {c['item']} | {c['measured']} | {c['threshold']} | "
+                    f"{'通过' if c['ok'] else '**未通过**'} |")
+    lines = ["", "---", "", "## 校验附录", "",
+             f"**判定：{e['word']}** — {e['exported']}/{e['total']} 块；"
+             f"{len(e['leads'])} 处段落级线索。", "", *rows, ""]
+    if e["leads"]:
+        # Two per term, not twenty of the worst: one bad dictionary entry (a term
+        # stored with its given name) would otherwise bury every other lead, and
+        # a reader needs the *shape* of the problem more than 27 identical rows.
+        by_term: dict[str, list[dict]] = {}
+        for lead in e["leads"]:
+            by_term.setdefault(lead["term"], []).append(lead)
+        lines += ["**勘误线索**", ""]
+        shown = 0
+        for term, items in by_term.items():
+            for lead in items[:2]:
+                if shown >= 20:
+                    break
+                shown += 1
+                lines.append(
+                    f"{shown}. 第 {lead['chunk']} 块第 {lead['para']} 段："
+                    f"原文含 `{lead['term']}`，该段未见定稿译法「{lead['expected']}」。"
+                    f"原文「…{lead['source']}…」／译文开头「{lead['actual']}」")
+            if len(items) > 2:
+                lines.append(f"   （`{term}` 另有 {len(items) - 2} 处同类线索，未逐条列出）")
+            if shown >= 20:
+                break
+        lines.append("")
+    drift = e["cons"].get("drift") or []
+    if drift:
+        lines += ["**术语漂移**", ""]
+        for d in drift:
+            lines.append(f"- `{d['term']}` 应为「{d['expected']}」，"
+                         f"第 {_compact(d['chunks'])} 块未使用"
+                         + (f"（该词在 {d['added_at']} 之后才入库）"
+                            if d.get("submitted_before_term_existed") else ""))
+        lines.append("")
+    swapped = e["cons"].get("swapped") or []
+    if swapped:
+        lines += ["**未单独出现的译名**", ""]
+        for s in swapped:
+            lines.append(f"- 「{s['expected']}」在全书未单独出现，都写成「{s['found']}」"
+                         f"（{s['mentions']} 处，第 {_compact(s['chunks'])} 块）")
+        lines.append("")
+    stray = e["cons"].get("stray_latin") or []
+    if stray:
+        lines += ["**中文段落内的英文**", ""]
+        for s in stray:
+            paras = _compact(list(s.get("paras") or []))
+            lines.append(f"- 第 {s['chunk']} 块"
+                         + (f"（第 {paras} 段）" if paras else "")
+                         + f"：{'、'.join(s.get('words') or [])}")
+        lines.append("")
+    declared = e["cons"].get("declared") or []
+    if declared:
+        lines += ["**声明异名**", ""]
+        for d in declared:
+            lines.append(f"- `{d['term']}` → 「{d['as']}」"
+                         + (f"（{d['why']}）" if d.get("why") else ""))
+        lines.append("")
+    meta = {"job": job["id"], "title": job.get("title", ""), "chunks": e["total"],
+            "exported": e["exported"], "glossary_rev": job.get("glossary_rev", 0),
+            "verdict": e["verdict"], "at": time.strftime("%Y-%m-%dT%H:%M:%S")}
+    lines += ["```json", json.dumps(meta, ensure_ascii=False), "```", ""]
+    return "\n".join(lines)
+
+
 @mcp.tool()
 @_serialized("job_id")
 def export_job(job_id: str, out_path: str = "", fmt: str = "md") -> dict:
@@ -2732,37 +2902,29 @@ def _export(job: dict, out_path: str = "", fmt: str = "md") -> dict:
     integ = _integrity(job)
     unverified = [i for i in _submitted(job)
                   if job["translations"][str(i)].get("verified") is False]
-    repaired_total = sum(len(job["translations"][str(i)].get("repaired") or [])
-                         for i in _submitted(job))
     holes = _compact(sorted(set(missing) | set(_deferred(job)) | set(blocked)))
     forced = [i for i in _submitted(job)
               if job["translations"][str(i)].get("forced")]
-    declared = [f"{d.get('term')}→{d.get('as')}" for d in cons.get("declared") or []]
+    errata = _errata(job) if fmt == "md" else None
     if fmt == "md":
-        body = f"# {job['title']}\n\n> exported {time.strftime('%Y-%m-%d %H:%M:%S')}; " \
-               f"{len(parts)}/{total} chunks" + \
-               (f"; holes {holes}" if holes else "") + \
-               (f"; stored on the third try despite qc {_compact(forced)}" if forced else "") + \
-               (f"; qc flagged {_compact(flagged)}" if flagged else "") + \
-               (f"; refused text withheld in {_compact(blocked)}" if blocked else "") + \
-               (f"; unverified {_compact(unverified)}" if unverified else "") + \
-               (f"; payload/chain errors {_compact(integ['payload_checksum_mismatch'] + integ['chain_broken'])}"
-                if not integ["ok"] else "") + \
-               (f"; glossary drift in chunks {_compact(cons['drift_chunks'])}" if not cons["clean"] else "") + \
-               (f"; a term never used bare in {len(cons['swapped_chunks'])} chunks" if cons["swapped_chunks"] else "") + \
-               (f"; thin name coverage in {len(cons['weak_chunks'])} chunks" if cons["weak_coverage"] else "") + \
-               (f"; untranslated latin in {len(cons['stray_chunks'])} chunks" if cons["stray_chunks"] else "") + \
-               (f"; declared renderings {_compact(declared)}" if declared else "") + \
-               (f"; {repaired_total} term repairs applied server-side" if repaired_total else "") + \
-               "\n\n" + body
+        # The sheet opens as a book and closes with its own audit: everything a
+        # reader needs is either in the text or after it, never in front of it.
+        body = f"# {job['title']}\n\n" + body + _errata_md(job, errata)
     out = Path(out_path) if out_path else EXPORTS_DIR / f"{job['id']}-export.{fmt}"
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(body, encoding="utf-8")
+    message = f"成品已导出（{fmt}，{len(parts)}/{total} 块）：\n{out}"
+    if errata:
+        message += (f"\n判定：{errata['word']} · "
+                    f"{len(errata['leads'])} 处勘误线索 · 详见文末「校验附录」")
     receipt = {"ok": True, "path": str(out), "exported": len(parts),
-               "message": f"成品已导出（{fmt}，{len(parts)}/{total} 块）：\n{out}",
+               "message": message,
                "missing": missing, "flagged": flagged, "unverified": unverified,
                "blocked": blocked, "holes": holes, "forced": forced,
-               "integrity": integ, "consistency": cons}
+               "integrity": integ, "consistency": cons,
+               **({"errata": {"verdict": errata["verdict"],
+                              "checks": errata["checks"],
+                              "leads": len(errata["leads"])}} if errata else {})}
     if fmt == "md":                      # teach the series once, not twice
         promo = _promote_learned(job)
         if promo["promoted"]:
