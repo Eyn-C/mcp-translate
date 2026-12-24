@@ -47,6 +47,17 @@ finished: true 时把 export.message（两条路径）原样告诉用户。
 换书：use_job(书名)。不要解释，不要写脚本。
 ```
 
+## 命令行驱动（模型不会调工具时）
+
+翻译模型（Hy-MT 这类）只会"给一段译一段"，不会调 MCP 工具。用 `translate.py` 当嘴，服务端仍是裁判：
+
+```bash
+python translate.py --title "书名" --source book.txt \
+  --api http://127.0.0.1:8081/v1 --model hy-mt --chunk-chars 6000
+```
+
+它循环 `pull_chunk` → 送模型 → `deliver`，被拒就把服务端给的 `fix` 拼进下一次提示词。状态和 MCP 那条路完全一样，所以这里跑到一半可以回客户端接着跑，反过来也行。常用参数：`--resume` 接着最近的任务、`--limit N` 收下 N 块就停、`--style "文学小说"`、`--target-lang`、`--dry` 只看第一块提示词。
+
 ## 循环
 
 `pull_chunk()` 决定翻哪块并发一张票，模型只翻译这一段，`deliver(ticket, text)` 负责清洗、QC 和下一步：

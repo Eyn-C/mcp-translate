@@ -47,6 +47,17 @@ finished: true -> quote export.message (both paths) to the user verbatim.
 Switch books with use_job(<title>). Do not explain. Do not write scripts.
 ```
 
+## Command-line driver (models that cannot call tools)
+
+Translation models such as Hy-MT only translate the text handed to them; they cannot call MCP tools. `translate.py` is the mouth, and the server stays the referee:
+
+```bash
+python translate.py --title "book" --source book.txt \
+  --api http://127.0.0.1:8081/v1 --model hy-mt --chunk-chars 6000
+```
+
+It loops `pull_chunk` → model → `deliver`, and folds the server's `fix` into the next prompt when a chunk is refused. State is identical to the MCP path, so a run started here can be finished from the client and the other way round. Useful flags: `--resume`, `--limit N`, `--style`, `--target-lang`, `--dry`.
+
 ## The loop
 
 `pull_chunk()` picks the chunk and hands out a ticket; the model translates; `deliver(ticket, text)` cleans, runs QC and decides:
