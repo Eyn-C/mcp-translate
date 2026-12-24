@@ -2135,6 +2135,22 @@ def _resume_job(data: dict, glossary: dict | None = None, note: str = "",
             "note": note or f"unfinished job resumed (title: {data.get('title')!r})"}
 
 
+def _as_local_path(value: str) -> str:
+    """Accept whatever a client hands over for a file: a plain path, a quoted
+    path, or a file:// URL — chat clients attach files as URLs, and the copy they
+    keep is often a uuid-named one. Nothing is guessed beyond that."""
+    import urllib.parse
+    s = str(value or "").strip().strip('"').strip("'").strip()
+    if s.lower().startswith("file:"):
+        s = s[5:]
+        if s.startswith("//"):
+            s = s[2:]
+        s = urllib.parse.unquote(s)
+        if re.match(r"^/[A-Za-z]:", s):        # /C:/… → C:/…
+            s = s[1:]
+    return s
+
+
 @mcp.tool()
 @_serialized(None)
 def open_job(title: str, source_text: str = "", source_path: str = "",
@@ -2198,6 +2214,7 @@ def open_job(title: str, source_text: str = "", source_path: str = "",
     if bool(source_text) == bool(source_path):
         return {"ok": False, "error": "provide exactly one of source_text / source_path"}
     if source_path:
+        source_path = _as_local_path(source_path)   # file:// URL → local path
         p = Path(source_path)
         if not p.exists():
             return {"ok": False, "error": f"file not found: {source_path}",
@@ -4408,7 +4425,8 @@ def start_run(job_id: str = "", title: str = "", source_path: str = "",
                         "model=该端点上的模型 id"}
 
     jid = job_id
-    if not title.strip() and source_path.strip():
+    source_path = _as_local_path(source_path)
+    if not title.strip() and source_path:
         title = Path(source_path).stem      # the book names itself, not "untitled"
     if not jid.strip() and (title.strip() or source_text.strip() or source_path.strip()):
         opened = open_job(title or "untitled", source_path=source_path,

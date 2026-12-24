@@ -2234,6 +2234,30 @@ def main():
     assert unknown.get("ok") is False and unknown.get("error") == "unknown run_id", unknown
     print("PASS R122 run_status on an unknown run answers instead of crashing")
 
+    # R123: clients hand files over as file:// URLs (Cherry does), and the copy
+    # they keep is often uuid-named. Accept the URL, and let the file name the
+    # book when no title is given.
+    url_src = Path(TMP) / "url book.txt"
+    url_src.write_text("A short book about a very long bridge.\n\n"
+                       "It ended before anyone crossed it.", encoding="utf-8")
+    url = "file:///" + str(url_src).replace("\\", "/").replace(" ", "%20")
+    run3 = tool("start_run", {"source_path": url, "api": api, "model": "stub"})
+    st3, deadline3 = {}, time.time() + 60
+    while time.time() < deadline3:
+        st3 = tool("run_status", {"run_id": run3["run_id"]})
+        if st3.get("state") in ("finished", "failed", "stopped"):
+            break
+        time.sleep(0.2)
+    assert st3.get("state") == "finished", st3
+    titles = set()
+    for f in (Path(TMP) / "state" / "jobs").glob("*.json"):
+        try:                              # R10 leaves a corrupt file behind on purpose
+            titles.add(json.loads(f.read_text(encoding="utf-8")).get("title"))
+        except ValueError:
+            continue
+    assert "url book" in titles, titles
+    print("PASS R123 a file:// URL with %20 resolves, and names the book")
+
     stub.shutdown()
 
     proc.terminate()
