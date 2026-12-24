@@ -4276,6 +4276,32 @@ def _release_runner(job_id: str) -> None:
         pass
 
 
+def _fix_text(value) -> str:
+    """deliver() answers a refusal with `fix` as a LIST of hints. A driver has to
+    hand it back to the model as one paragraph of instructions, so flatten it —
+    and never assume the shape: a future hint may be a dict."""
+    if not value:
+        return ""
+    if isinstance(value, str):
+        return value.strip()
+    if isinstance(value, dict):
+        value = [value]
+    parts = []
+    for item in value:
+        if isinstance(item, str):
+            parts.append(item.strip())
+            continue
+        if isinstance(item, dict):
+            head = " ".join(str(x) for x in (item.get("kind"), item.get("term")) if x)
+            body = "; ".join(str(item[k]) for k in ("detail", "message", "text")
+                             if item.get(k))
+            parts.append((head + "：" if head else "") + (body or
+                         json.dumps(item, ensure_ascii=False)))
+            continue
+        parts.append(str(item))
+    return "；".join(p for p in parts if p)
+
+
 def run_job(job_id: str = "", *, api: str = "", model: str = "",
             target_lang: str = "zh-CN", style_guide: str = "",
             system_prompt: str = "", max_tries: int = DRIVER_TRIES, limit: int = 0,
@@ -4384,7 +4410,7 @@ def run_job(job_id: str = "", *, api: str = "", model: str = "",
                          note=res.get("note"))
                     settled = True
                     break
-                last_error = (res.get("fix") or "").strip()
+                last_error = _fix_text(res.get("fix"))
                 emit("rejected", attempts=res.get("attempts", attempt),
                      fix=last_error[:400])
                 prompt = base + ("\n\n上一次的译文被拒收，原因：" + last_error
@@ -4447,9 +4473,14 @@ def start_run(job_id: str = "", title: str = "", source_path: str = "",
 
     run_id = "run-%d" % int(time.time() * 1000)
     stop = threading.Event()
+    already, total_chunks = 0, 0
+    job_now, _ = _resolve_job(jid) if jid.strip() else (None, None)
+    if job_now is not None:                 # so the first reply is not a bare 0/0
+        already, total_chunks = len(_submitted(job_now)), len(job_now["chunks"])
     rec = {"run_id": run_id, "job_id": jid, "state": "starting",
-           "started": time.strftime("%Y-%m-%dT%H:%M:%S"), "done": 0, "total": 0,
-           "chunk": None, "attempts": 0, "last_error": "", "fix": "",
+           "started": time.strftime("%Y-%m-%dT%H:%M:%S"), "done": already,
+           "total": total_chunks, "chunk": "%d/%d" % (already, total_chunks),
+           "attempts": 0, "last_error": "", "fix": "",
            "export": None, "log": []}
     with _RUNS_LOCK:
         _RUNS[run_id] = rec
@@ -4501,6 +4532,7 @@ def start_run(job_id: str = "", title: str = "", source_path: str = "",
     thread.start()
     rec["state"] = "running"
     return {"ok": True, "run_id": run_id, "job_id": jid, "state": "running",
+            "progress": "%d/%d" % (already, total_chunks),
             "next": "run_status(run_id=%s) 看进度；stop_run 停" % run_id}
 
 

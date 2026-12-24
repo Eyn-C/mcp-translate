@@ -2258,6 +2258,54 @@ def main():
     assert "url book" in titles, titles
     print("PASS R123 a file:// URL with %20 resolves, and names the book")
 
+    # R124: deliver() refuses with `fix` as a LIST of hints; the driver has to
+    # fold them into one paragraph. Getting that type wrong once killed a live
+    # run silently, so the retry path gets an end-to-end test.
+    class RejectHandler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            n = int(self.headers.get("Content-Length") or 0)
+            body = json.loads(self.rfile.read(n).decode("utf-8"))
+            prompt = body["messages"][-1]["content"]
+            source = prompt.split("不要额外解释：", 1)[-1]
+            source = source.split("\n\n上一次的译文被拒收", 1)[0].strip()
+            paras = [p.strip() for p in re.split(r"\n\s*\n", source) if p.strip()]
+            if "上一次的译文被拒收" not in prompt:
+                out = ["This line stayed in English on purpose." for _ in paras]
+            else:
+                filler = "这是改正之后的译文段落，用来证明被拒之后还能接着跑。"
+                out = []
+                for p in paras:
+                    want = max(12, int(len(p) * 0.7))
+                    out.append((filler * (want // len(filler) + 1))[:want])
+            payload = json.dumps(
+                {"choices": [{"message": {"content": "\n\n".join(out)}}]}
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def log_message(self, *a):
+            pass
+
+    stub2 = http.server.ThreadingHTTPServer(("127.0.0.1", 0), RejectHandler)
+    threading.Thread(target=stub2.serve_forever, daemon=True).start()
+    api2 = "http://127.0.0.1:%d/v1" % stub2.server_address[1]
+    j124 = tool("open_job", {"title": "reject-then-fix", "source_text": SRC,
+                             "chunk_chars": 400})
+    run4 = tool("start_run", {"job_id": j124["job_id"], "api": api2, "model": "stub"})
+    st4, deadline4 = {}, time.time() + 90
+    while time.time() < deadline4:
+        st4 = tool("run_status", {"run_id": run4["run_id"]})
+        if st4.get("state") in ("finished", "failed", "stopped"):
+            break
+        time.sleep(0.2)
+    assert st4.get("state") == "finished", st4
+    assert st4.get("done") == st4.get("total"), st4
+    print("PASS R124 a refusal's list-shaped fix is folded back and the run survives")
+    stub2.shutdown()
+
     stub.shutdown()
 
     proc.terminate()
