@@ -4408,6 +4408,8 @@ def start_run(job_id: str = "", title: str = "", source_path: str = "",
                         "model=该端点上的模型 id"}
 
     jid = job_id
+    if not title.strip() and source_path.strip():
+        title = Path(source_path).stem      # the book names itself, not "untitled"
     if not jid.strip() and (title.strip() or source_text.strip() or source_path.strip()):
         opened = open_job(title or "untitled", source_path=source_path,
                           source_text=source_text, target_lang=target_lang,
