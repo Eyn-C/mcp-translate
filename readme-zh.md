@@ -2,7 +2,7 @@
 
 [English](readme.md) · **简体中文**
 
-面向 MCP 客户端的分段翻译状态机。状态放在服务端而不是对话里，模型每轮只看一块，"越翻越差"这件事就不发生了。翻译引擎是客户端自己的模型，server 不碰任何模型 endpoint。
+面向 MCP 客户端的分段翻译状态机。状态放在服务端而不是对话里，模型每轮只看一块，"越翻越差"这件事就不发生了。通常翻译引擎是客户端自己的模型，server 只当裁判。碰上压根不会调工具的模型（专用翻译模型），`start_run` 会用同一个循环、在你指定的任意 OpenAI 兼容端点上把整本书跑完；除它以外，没有第二个工具碰网络。
 
 不绑定语言方向：源语言按书写系统自动识别，目标语言用 `target_lang` 指定（`zh-CN`、`en`、`ja`、`ko`、`ru`、`ar`、`fr`、`th`…）。
 
@@ -47,16 +47,31 @@ finished: true 时把 export.message（两条路径）原样告诉用户。
 换书：use_job(书名)。不要解释，不要写脚本。
 ```
 
-## 命令行驱动（模型不会调工具时）
+## 模型不会调工具时（`start_run`）
 
-翻译模型（Hy-MT 这类）只会"给一段译一段"，不会调 MCP 工具。用 `translate.py` 当嘴，服务端仍是裁判：
+翻译模型（Hy-MT 这类）只会"给一段译一段"，不会调 MCP 工具，循环得放在这一侧。两种驱动方式，同一份实现，同一份磁盘状态。
+
+客户端里——三个工具，不用装任何东西：
+
+```json
+start_run(job_id="书名", api="http://127.0.0.1:8081/v1", model="hy-mt",
+          chunk_chars=6000, sampling={"top_k": 20, "repeat_penalty": 1.05})
+→ {"run_id": "run-…", "state": "running"}
+run_status(run_id="run-…")    # 进度、当前块、最近一次被拒原因
+stop_run(run_id="run-…")      # 在处理完手上这块之后停
+```
+
+`start_run` 立刻返回，翻译在后台线程里跑。给了 `title`/`source_path` 就先建任务（`chunk_chars` 只在这一步生效）；都不给就接着当前未完成的任务。同一个任务全进程只允许一个 runner——命令行和客户端不会同时啃同一本书。
+
+终端里——同一个循环，打印出来：
 
 ```bash
 python translate.py --title "书名" --source book.txt \
-  --api http://127.0.0.1:8081/v1 --model hy-mt --chunk-chars 6000
+  --api http://127.0.0.1:8081/v1 --model hy-mt --chunk-chars 6000 \
+  --param top_k=20 --param repeat_penalty=1.05
 ```
 
-它循环 `pull_chunk` → 送模型 → `deliver`，被拒就把服务端给的 `fix` 拼进下一次提示词。状态和 MCP 那条路完全一样，所以这里跑到一半可以回客户端接着跑，反过来也行。常用参数：`--resume` 接着最近的任务、`--limit N` 收下 N 块就停、`--style "文学小说"`、`--target-lang`、`--dry` 只看第一块提示词。
+代码里没有写死"翻哪本书、用哪个模型、切多大"：书是一个任务，端点和模型是参数，块大小是任务字段（`rechunk` 可以中途改），`sampling` 原样进请求体——llama.cpp、vLLM、Ollama、云端 API 全都只是参数不同。常用参数：`--resume` 接着最近的任务、`--limit N` 收下 N 块就停、`--style "文学小说"`、`--target-lang`、`--dry` 只看第一块提示词、`--param k=v` 透传采样参数。状态和 MCP 那条路完全一样：这里跑到一半可以回客户端接着跑，反过来也行。
 
 ## 循环
 
@@ -93,6 +108,9 @@ python translate.py --title "书名" --source book.txt \
 | `set_glossary` | 写回审过的字典；要么全收要么全不收，每条带 `kind` 和一句 `note`。第二轮提交即冻结，此后 QC 按它硬校验，导出附录写明字典到底审没审 |
 | `remember_glossary` | 把某个 job 的术语提升为 `glossary.json`，`overrides={"Arron":"亚伦"}` 一次改掉全系列 |
 | `glossary_lookup` | 查字典：给一段文字返回该用的译名，不给则返回全表（前 300 条） |
+| `start_run` | 后台把整本书翻完：`api`/`model` 指向任意 OpenAI 兼容端点，`sampling` 原样透传，`chunk_chars` 只对新建任务生效。立刻返回 `run_id` |
+| `run_status` | 这个 run 的进度：当前块、被拒次数、最近一次 `fix`、导出路径 |
+| `stop_run` | 收完手上这块就停；不会有写了一半的块，下次接着跑即可 |
 
 job 不存在时返回 `{"ok": false, "error": "job not found: …"}`，不抛异常。
 
@@ -169,7 +187,7 @@ python smoke_test.py   # stdio 握手 + 主流程 + 119 条回归（R1–R119）
 
 ## 安全边界
 
-`source_path` / `export_job(out_path)` 接受任意本机路径，读写都在当前用户权限内、无沙箱。本机自用工具，不要暴露给不受信任的客户端。
+`source_path` / `export_job(out_path)` 接受任意本机路径，读写都在当前用户权限内、无沙箱。`start_run` 会连你给的那个地址——它是全仓唯一开 socket 的地方，且只有真的发起 run 时才会连。本机自用工具，不要暴露给不受信任的客户端。
 
 ## 第三方代码
 

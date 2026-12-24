@@ -2,7 +2,7 @@
 
 **English** · [简体中文](readme-zh.md)
 
-A chunked translation state machine for MCP clients. State lives in the server, not in the conversation: the model sees one chunk per turn, so "the longer the session, the worse the translation" stops happening. The client's own model is the translation engine; the server never touches a model endpoint.
+A chunked translation state machine for MCP clients. State lives in the server, not in the conversation: the model sees one chunk per turn, so "the longer the session, the worse the translation" stops happening. Normally the client's own model is the translation engine and the server only judges. When the model cannot call tools at all (dedicated translation models), `start_run` runs the same loop in a background thread against whatever OpenAI-compatible endpoint you name — no other tool touches the network.
 
 The language direction is not fixed. The source script is detected, the target is set with `target_lang` (`zh-CN`, `en`, `ja`, `ko`, `ru`, `ar`, `fr`, `th`, …).
 
@@ -47,16 +47,31 @@ finished: true -> quote export.message (both paths) to the user verbatim.
 Switch books with use_job(<title>). Do not explain. Do not write scripts.
 ```
 
-## Command-line driver (models that cannot call tools)
+## Models that cannot call tools (`start_run`)
 
-Translation models such as Hy-MT only translate the text handed to them; they cannot call MCP tools. `translate.py` is the mouth, and the server stays the referee:
+Translation models (Hy-MT and the like) only translate the text they are handed; they never call a tool, so the loop has to run on this side. Two ways to drive it, one implementation, one on-disk state.
+
+From the client — three tools, nothing to install:
+
+```json
+start_run(job_id="book", api="http://127.0.0.1:8081/v1", model="hy-mt",
+          chunk_chars=6000, sampling={"top_k": 20, "repeat_penalty": 1.05})
+→ {"run_id": "run-…", "state": "running"}
+run_status(run_id="run-…")    # progress, current chunk, last refusal
+stop_run(run_id="run-…")      # stops after the chunk in flight
+```
+
+`start_run` returns at once and translates in a background thread. With `title`/`source_path` it opens the job first (that is where `chunk_chars` applies); with neither it continues the current unfinished job. One runner per job across processes — the CLI and a client cannot chew the same book twice.
+
+From a terminal — the same loop, printed:
 
 ```bash
 python translate.py --title "book" --source book.txt \
-  --api http://127.0.0.1:8081/v1 --model hy-mt --chunk-chars 6000
+  --api http://127.0.0.1:8081/v1 --model hy-mt --chunk-chars 6000 \
+  --param top_k=20 --param repeat_penalty=1.05
 ```
 
-It loops `pull_chunk` → model → `deliver`, and folds the server's `fix` into the next prompt when a chunk is refused. State is identical to the MCP path, so a run started here can be finished from the client and the other way round. Useful flags: `--resume`, `--limit N`, `--style`, `--target-lang`, `--dry`.
+Nothing about a book, a model or a chunk size is baked into the code: the book is a job, the endpoint and the model are arguments, the chunk size is a job field (`rechunk` changes it mid-book), and `sampling` goes into the request body verbatim — a llama.cpp server, vLLM, Ollama or a cloud API are all just parameters. Useful flags: `--resume`, `--limit N`, `--style`, `--target-lang`, `--dry`, `--param k=v`. State is identical to the MCP path: start here, finish in the client, or the other way round.
 
 ## The loop
 
@@ -93,6 +108,9 @@ It loops `pull_chunk` → model → `deliver`, and folds the server's `fix` into
 | `set_glossary` | Write the sheet decided in the audit; all-or-nothing, one line per term with `kind` and a one-sentence `note`. The round-2 submission freezes it — from then on QC enforces it and the export appendix states whether the sheet was audited at all |
 | `remember_glossary` | Promote a job's terms into `glossary.json`, optionally rewriting a name series-wide (`overrides={"Arron":"亚伦"}`) |
 | `glossary_lookup` | The dictionary: renderings for a given text, or the whole table (first 300) |
+| `start_run` | Translate a whole book in the background: `api`/`model` of any OpenAI-compatible endpoint, `sampling` passed through verbatim, `chunk_chars` for a new job. Returns a `run_id` immediately |
+| `run_status` | Progress of that run: current chunk, refusals, last `fix`, export paths |
+| `stop_run` | Stop after the chunk in flight; nothing is half-written, so resuming is safe |
 
 An unknown job returns `{"ok": false, "error": "job not found: …"}` instead of raising.
 
@@ -169,7 +187,7 @@ Files: `server.py`, `smoke_test.py`, `pyproject.toml`, `LICENSE`, `readme-zh.md`
 
 ## Security
 
-`source_path` and `export_job(out_path)` accept arbitrary local paths, read and written with the current user's permissions and no sandbox. Local single-user tool: do not expose it to untrusted clients.
+`source_path` and `export_job(out_path)` accept arbitrary local paths, read and written with the current user's permissions and no sandbox. `start_run` will talk to whatever URL you give it — it is the one place that opens a socket, and only when a run is started. Local single-user tool: do not expose it to untrusted clients.
 
 ## Third-party code
 
@@ -184,4 +202,3 @@ MIT-licensed, see `LICENSE`.
 
 - tmx import, XLIFF export
 - a persistent `bible` field (character sheets, tone rules) injected every turn
-- optional locking for concurrent jobs

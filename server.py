@@ -7,6 +7,13 @@ handed one chunk plus the previous chunk's tail, a summary and the glossary per
 turn, so conversation length cannot degrade translation quality, and job state
 survives across sessions.
 
+Form B: the model cannot call tools at all (dedicated translation models), so
+start_run() runs the same loop in a background thread against any
+OpenAI-compatible endpoint you name; run_status() and stop_run() drive it. It is
+the only code path here that opens a socket, and only when asked. Everything
+about the book (source, chunk size, glossary) is job state, everything about the
+endpoint is an argument — no model, book or chunk size is written into the code.
+
 Tools:
   open_job            start (or resume) a translation job; chunks source server-side
                       and returns mined name candidates for the glossary
@@ -19,6 +26,10 @@ Tools:
   check_consistency   audit glossary rendering across all submitted chunks
   export_job          export finished translation (md/txt)
   add_glossary        add/override glossary terms mid-job
+  start_run           translate a whole job in the background against an
+                      OpenAI-compatible endpoint (for models that cannot call tools)
+  run_status          progress of a start_run: current chunk, refusals, export
+  stop_run            stop a start_run after the chunk in flight
 
 State: one JSON file per job under MCP_TRANSLATE_HOME (default: the per-user
 data area of whatever OS runs it — %LOCALAPPDATA%\\mcp-translate\\jobs on
@@ -4114,6 +4125,411 @@ def remember_glossary(job_id: str = "", overrides: dict | None = None) -> dict:
             "global_total": len(terms), "jobs_updated": touched,
             "note": "new jobs inherit this table; unfinished jobs were re-pointed, "
                     "finished volumes keep the text they shipped"}
+
+
+# ---------------------------------------------------------------- model driver
+# Opt-in, and the only place in this file that talks to a model. By default the
+# client's model does the translating and this server stays a referee. But a
+# translation model (Hy-MT and friends) cannot call tools — it only answers
+# "here is a paragraph, give me the Chinese". start_run() runs the loop itself
+# for those, so the client can move a whole book with one tool call.
+#
+# Single implementation on purpose: translate.py (the terminal CLI) calls
+# run_job() below instead of carrying its own copy of the loop.
+
+TARGET_NAMES = {
+    "zh-CN": "简体中文", "zh-cn": "简体中文", "zh": "中文",
+    "zh-TW": "繁体中文", "zh-tw": "繁体中文",
+    "en": "English", "ja": "日本語", "ko": "한국어",
+    "fr": "法语", "de": "德语", "ru": "俄语", "es": "西班牙语",
+}
+
+# Only the fields every OpenAI-compatible endpoint understands. Anything else
+# (top_k, repeat_penalty, min_p, presence_penalty …) is whatever the caller
+# passes in `sampling` — the driver must not assume which server it is talking
+# to, nor which model.
+DRIVER_DEFAULTS = {"temperature": 0.4, "top_p": 0.6, "max_tokens": 8192}
+DRIVER_TIMEOUT = 1800
+DRIVER_TRIES = 3
+
+_RUNS: dict[str, dict] = {}
+_RUN_STOPS: dict[str, threading.Event] = {}
+_RUNS_LOCK = threading.Lock()
+_RUNNER_STALE_SECS = 6 * 3600     # a claim older than this is a crashed runner
+
+
+def _target_name(code: str) -> str:
+    return TARGET_NAMES.get(code or "", code or "")
+
+
+def _driver_prompt(chunk: str, glossary: dict, prev_tail: str, target: str,
+                   style_guide: str, system_prompt: str) -> str:
+    """One user message, in the shape translation models are trained on.
+
+    Deliberately plain: the prompt states the rules once, then deliver()'s `fix`
+    says exactly what still fails. Two referees that disagree only confuse it.
+    """
+    parts: list[str] = []
+    if glossary:
+        parts.append("参考下面的翻译：")
+        parts.extend("%s 翻译成 %s" % (k, v) for k, v in glossary.items())
+        parts.append("")
+
+    rules = [
+        "正文里不出现英文单词、英文缩写或拉丁字母",
+        "人名、地名、机构名、自造词按读音音译，首次出现可用括号补出原词",
+        "保持原文的段落数量与顺序，不加解释、不加小标题",
+    ]
+    if (style_guide or "").strip():
+        rules.insert(0, "译文风格：%s" % style_guide.strip())
+    parts.append("翻译要求：" + "；".join(rules) + "。")
+
+    if (prev_tail or "").strip():
+        parts.append("")
+        parts.append("上文末尾（仅供衔接语气，不要翻译）：")
+        parts.append(prev_tail.strip())
+
+    if (system_prompt or "").strip():
+        # only meaningful for chat models; MT models ignore a system role, so it
+        # rides in the user turn where nothing can drop it
+        parts.append("")
+        parts.append(system_prompt.strip())
+
+    parts.append("")
+    parts.append("将以下文本翻译为%s，注意只需要输出翻译后的结果，不要额外解释：" % target)
+    parts.append("")
+    parts.append(chunk)
+    return "\n".join(parts)
+
+
+def _driver_call(api: str, model: str, prompt: str, opts: dict) -> str:
+    """One /chat/completions round trip. `opts` goes into the body as-is, so a
+    llama.cpp server, vLLM, Ollama or a cloud API are all configured by
+    parameters, never by guessing a preset in code."""
+    import urllib.request
+    body = {"model": model, "messages": [{"role": "user", "content": prompt}],
+            "stream": False}
+    body.update({k: v for k, v in opts.items() if k not in ("timeout", "max_tries")})
+    req = urllib.request.Request(
+        api.rstrip("/") + "/chat/completions",
+        data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
+        headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=opts.get("timeout") or DRIVER_TIMEOUT) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+    msg = data["choices"][0]["message"]
+    text = (msg.get("content") or "").strip()
+    if not text and msg.get("reasoning_content"):
+        raise ValueError("model returned reasoning but no translation")
+    return text
+
+
+def _runner_path(job_id: str) -> Path:
+    return _jobs_dir() / ("%s.runner" % job_id)
+
+
+def _claim_runner(job_id: str, force: bool = False) -> dict:
+    """One runner per job, across processes: the CLI and the MCP server can both
+    be told to run the same book, and two loops would overwrite each other's
+    chunks. A claim older than six hours is treated as a crashed runner."""
+    path = _runner_path(job_id)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(str(path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+    except FileExistsError:
+        try:
+            held = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            held = {}
+        age = time.time() - float(held.get("ts") or 0)
+        if not force and age < _RUNNER_STALE_SECS:
+            return {"ok": False, "error": "another runner holds this job",
+                    "holder": held,
+                    "hint": "停止它，或传 force=true（确认对方已经不在跑）"}
+        path.unlink(missing_ok=True)
+        fd = os.open(str(path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        json.dump({"pid": os.getpid(), "ts": time.time()}, fh)
+    return {"ok": True}
+
+
+def _release_runner(job_id: str) -> None:
+    try:
+        _runner_path(job_id).unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def run_job(job_id: str = "", *, api: str = "", model: str = "",
+            target_lang: str = "zh-CN", style_guide: str = "",
+            system_prompt: str = "", max_tries: int = DRIVER_TRIES, limit: int = 0,
+            sampling: dict | None = None, force: bool = False,
+            stop: threading.Event | None = None, on_event=None) -> dict:
+    """Run the chunk loop synchronously. The only translation logic in the repo.
+
+    Everything about *what* to translate lives in the job (source, chunk size,
+    glossary); everything about *how* lives in the arguments. Returns a summary
+    dict; every step is also reported through `on_event` so a CLI can print it
+    and an MCP run can publish it.
+    """
+    opts = dict(DRIVER_DEFAULTS)
+    opts.update({k: v for k, v in (sampling or {}).items() if v is not None})
+    if not api.strip() or not model.strip():
+        return {"ok": False, "error": "api and model are required",
+                "hint": "e.g. api=http://127.0.0.1:8081/v1 model=hy-mt"}
+
+    def emit(kind: str, **kw) -> None:
+        if on_event:
+            try:
+                on_event(dict(kind=kind, **kw))
+            except Exception:      # a broken printer must not kill the run
+                pass
+
+    job, err = _resolve_job(job_id) if job_id.strip() else (None, None)
+    if job is None:
+        job = _current_job()
+        if job is None or _cursor(job) is None:
+            cands = _unfinished_jobs()
+            job = cands[0] if cands else None
+    if job is None:
+        out = {"ok": False, "hint": "先 open_job 建任务，或传 job_id"}
+        if err:
+            out.update(err)
+        else:
+            out["error"] = "no unfinished job"
+        return out
+
+    jid = job["id"]
+    claim = _claim_runner(jid, force=force)
+    if not claim.get("ok"):
+        return claim
+
+    target = _target_name(target_lang)
+    accepted = 0
+    last_error = ""
+    started = time.time()
+    try:
+        while True:
+            if stop is not None and stop.is_set():
+                return {"ok": True, "stopped": True, "job_id": jid,
+                        "accepted": accepted, "secs": round(time.time() - started, 1)}
+            chunk = pull_chunk(jid)
+            if not chunk.get("ok"):
+                return {"ok": False, "job_id": jid, **chunk}
+            if chunk.get("finished"):
+                emit("finished", progress=chunk.get("progress"),
+                     export=chunk.get("export"))
+                return {"ok": True, "finished": True, "job_id": jid,
+                        "accepted": accepted, "progress": chunk.get("progress"),
+                        "export": chunk.get("export"),
+                        "secs": round(time.time() - started, 1)}
+
+            ticket = chunk["ticket"]
+            source = chunk.get("source", "")
+            glossary = chunk.get("glossary") or {}
+            base = _driver_prompt(source, glossary, chunk.get("prev_tail", ""),
+                                  target, style_guide, system_prompt)
+            emit("chunk", progress=chunk.get("progress"), chars=len(source),
+                 terms=len(glossary))
+            prompt = base
+            settled = False
+            for attempt in range(1, max_tries + 1):
+                if stop is not None and stop.is_set():
+                    return {"ok": True, "stopped": True, "job_id": jid,
+                            "accepted": accepted,
+                            "secs": round(time.time() - started, 1)}
+                t0 = time.time()
+                try:
+                    text = _driver_call(api, model, prompt, opts)
+                except Exception as exc:            # noqa: BLE001 — any transport fault
+                    last_error = "%s: %s" % (type(exc).__name__, exc)
+                    emit("error", attempt=attempt, error=last_error)
+                    time.sleep(2)
+                    continue
+                if not text.strip():
+                    last_error = "empty translation"
+                    emit("error", attempt=attempt, error=last_error)
+                    continue
+
+                res = deliver(ticket=ticket, text=text)
+                if not res.get("ok"):
+                    last_error = str(res.get("error") or res)
+                    emit("error", attempt=attempt, error=last_error)
+                    break
+                if res.get("accepted") or res.get("already_accepted"):
+                    accepted += 1
+                    emit("accepted", progress=res.get("progress"),
+                         chars=len(text), secs=round(time.time() - t0, 1),
+                         forced=bool(res.get("forced")))
+                    settled = True
+                    break
+                if res.get("deferred"):
+                    emit("deferred", progress=res.get("progress"),
+                         note=res.get("note"))
+                    settled = True
+                    break
+                last_error = (res.get("fix") or "").strip()
+                emit("rejected", attempts=res.get("attempts", attempt),
+                     fix=last_error[:400])
+                prompt = base + ("\n\n上一次的译文被拒收，原因：" + last_error
+                                 + "\n请逐条改正后重新输出这一整块的译文，只输出译文。")
+
+            if not settled:
+                return {"ok": False, "job_id": jid, "accepted": accepted,
+                        "error": last_error or "chunk did not settle",
+                        "hint": "下一轮用 --resume / start_run 继续同一块",
+                        "secs": round(time.time() - started, 1)}
+            if limit and accepted >= limit:
+                return {"ok": True, "job_id": jid, "accepted": accepted,
+                        "limit": limit, "secs": round(time.time() - started, 1)}
+    finally:
+        _release_runner(jid)
+
+
+@mcp.tool()
+def start_run(job_id: str = "", title: str = "", source_path: str = "",
+              source_text: str = "", api: str = "", model: str = "",
+              target_lang: str = "zh-CN", style_guide: str = "",
+              system_prompt: str = "", max_tries: int = DRIVER_TRIES, limit: int = 0,
+              chunk_chars: int = 0, context_mode: str = "",
+              sampling: dict | None = None, force: bool = False) -> dict:
+    """Run the whole loop in the background and return at once.
+
+    For a translation model that cannot call tools: it never sees a ticket, it
+    just gets a paragraph. `api`/`model` name any OpenAI-compatible endpoint;
+    `sampling` is passed into the request body verbatim (top_k, repeat_penalty,
+    min_p — whatever that server accepts). With `title`/`source_path` a new job
+    is opened first, `chunk_chars` included; otherwise the current unfinished
+    job is continued and its own chunk size is kept. Poll run_status(run_id) for
+    progress; stop_run(run_id) halts it after the chunk in flight.
+    """
+    if not api.strip() or not model.strip():
+        return {"ok": False, "error": "api and model are required",
+                "hint": "任何 OpenAI 兼容端点都行：api=http://host:port/v1，"
+                        "model=该端点上的模型 id"}
+
+    jid = job_id
+    if not jid.strip() and (title.strip() or source_text.strip() or source_path.strip()):
+        opened = open_job(title or "untitled", source_path=source_path,
+                          source_text=source_text, target_lang=target_lang,
+                          style_guide=style_guide,
+                          chunk_chars=chunk_chars or 10000,
+                          context_mode=context_mode or "lean")
+        if not opened.get("ok"):
+            return opened
+        jid = opened["job_id"]
+
+    with _RUNS_LOCK:
+        for rid, rec in _RUNS.items():
+            if rec.get("state") in ("running", "stopping") and (
+                    not jid or rec.get("job_id") == jid):
+                return {"ok": True, "run_id": rid, "job_id": rec.get("job_id"),
+                        "state": "running", "note": "已经有一个 run 在跑，接着用它就好"}
+
+    run_id = "run-%d" % int(time.time() * 1000)
+    stop = threading.Event()
+    rec = {"run_id": run_id, "job_id": jid, "state": "starting",
+           "started": time.strftime("%Y-%m-%dT%H:%M:%S"), "done": 0, "total": 0,
+           "chunk": None, "attempts": 0, "last_error": "", "fix": "",
+           "export": None, "log": []}
+    with _RUNS_LOCK:
+        _RUNS[run_id] = rec
+        _RUN_STOPS[run_id] = stop
+
+    def on_event(ev: dict) -> None:
+        with _RUNS_LOCK:
+            kind = ev.get("kind")
+            if ev.get("progress"):
+                rec["chunk"] = ev["progress"]
+                try:
+                    done, total = ev["progress"].split("/")
+                    rec["done"], rec["total"] = int(done), int(total)
+                except (ValueError, AttributeError):
+                    pass
+            if kind == "accepted":
+                rec["last_error"] = ""
+                rec["fix"] = ""
+            elif kind == "rejected":
+                rec["attempts"] = ev.get("attempts", 0)
+                rec["fix"] = ev.get("fix", "")
+            elif kind in ("error", "deferred"):
+                rec["last_error"] = ev.get("error") or ev.get("note", "")
+            elif kind == "finished":
+                rec["export"] = ev.get("export")
+            rec["log"].append({k: v for k, v in ev.items() if k != "export"})
+            del rec["log"][:-20]
+
+    def worker() -> None:
+        try:
+            summary = run_job(jid, api=api, model=model, target_lang=target_lang,
+                              style_guide=style_guide, system_prompt=system_prompt,
+                              max_tries=max_tries, limit=limit,
+                              sampling=sampling, force=force, stop=stop,
+                              on_event=on_event)
+        except Exception as exc:                     # noqa: BLE001 — report, don't die
+            summary = {"ok": False, "error": "%s: %s" % (type(exc).__name__, exc)}
+        with _RUNS_LOCK:
+            rec["state"] = ("finished" if summary.get("finished") else
+                            "stopped" if summary.get("stopped") else "failed")
+            rec["summary"] = summary
+            rec["ended"] = time.strftime("%Y-%m-%dT%H:%M:%S")
+            if summary.get("export"):
+                rec["export"] = summary["export"]
+            if summary.get("error"):
+                rec["last_error"] = summary["error"]
+
+    thread = threading.Thread(target=worker, name="translate-%s" % jid, daemon=True)
+    thread.start()
+    rec["state"] = "running"
+    return {"ok": True, "run_id": run_id, "job_id": jid, "state": "running",
+            "next": "run_status(run_id=%s) 看进度；stop_run 停" % run_id}
+
+
+@mcp.tool()
+def run_status(run_id: str = "", job_id: str = "") -> dict:
+    """Progress of a background run. Without run_id, the newest run is reported;
+    with job_id, the run (or plain job progress) for that book."""
+    with _RUNS_LOCK:
+        if run_id.strip():
+            rec = _RUNS.get(run_id.strip())
+            if rec is None:
+                return {"ok": False, "error": "unknown run_id",
+                        "runs": [{"run_id": r["run_id"], "job_id": r["job_id"],
+                                  "state": r["state"]} for r in _RUNS.values()]}
+            out = json.loads(json.dumps(rec, ensure_ascii=False, default=str))
+        else:
+            picks = [r for r in _RUNS.values()
+                     if not job_id.strip() or r.get("job_id") == job_id.strip()]
+            picks.sort(key=lambda r: r.get("started", ""))
+            if not picks:
+                job, err = (_resolve_job(job_id) if job_id.strip()
+                            else (_current_job(), None))
+                if job is None:
+                    return {"ok": True, "runs": [], **({"error": err["error"]} if err else {})}
+                return {"ok": True, "runs": [], "job_id": job["id"],
+                        "progress": job_status(job["id"]).get("done"),
+                        "total": len(job["chunks"])}
+            out = json.loads(json.dumps(picks[-1], ensure_ascii=False, default=str))
+    out["ok"] = True
+    return out
+
+
+@mcp.tool()
+def stop_run(run_id: str = "") -> dict:
+    """Ask a background run to stop after the chunk in flight. The chunk is
+    either stored or not stored — never half — so resuming later is safe."""
+    with _RUNS_LOCK:
+        targets = [r for r in _RUNS.values() if r.get("state") in ("running", "stopping")
+                   and (not run_id.strip() or r["run_id"] == run_id.strip())]
+        if not targets:
+            return {"ok": False, "error": "no running run",
+                    "runs": [{"run_id": r["run_id"], "state": r["state"]}
+                             for r in _RUNS.values()]}
+        for rec in targets:
+            rec["state"] = "stopping"
+            event = _RUN_STOPS.get(rec["run_id"])
+            if event is not None:
+                event.set()
+    return {"ok": True, "stopping": [r["run_id"] for r in targets]}
 
 
 def main() -> None:

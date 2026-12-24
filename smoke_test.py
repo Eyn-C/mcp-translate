@@ -87,6 +87,7 @@ def main():
     assert {"open_job", "next_chunk", "submit_translation", "job_status",
             "export_job", "add_glossary", "list_jobs",
             "check_consistency"} <= names, names
+    assert {"start_run", "run_status", "stop_run"} <= names, names
     print("PASS tools/list:", sorted(names))
 
     def raw(name, args):
@@ -2169,6 +2170,71 @@ def main():
     swapped119 = {s["term"] for s in c119["swapped"]}
     assert "Jenny" in swapped119 and "Foster" not in swapped119, c119["swapped"]
     print("PASS R119 福斯特先生 is the rendering, 珍妮特 is a different name")
+
+    # R120-R122: the background driver. A translation model cannot call tools,
+    # so the server has to run the loop itself — that path gets tested the same
+    # way the manual one does, against a stub endpoint standing in for the model.
+    import http.server
+    import threading
+    import time
+
+    class StubHandler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            n = int(self.headers.get("Content-Length") or 0)
+            body = json.loads(self.rfile.read(n).decode("utf-8"))
+            prompt = body["messages"][-1]["content"]
+            source = prompt.split("不要额外解释：", 1)[-1]
+            source = source.split("\n\n上一次的译文被拒收", 1)[0].strip()
+            paras = [p.strip() for p in re.split(r"\n\s*\n", source) if p.strip()]
+            filler = "这是测试译文段落，用来验证后台驱动循环把每一块都收下。"
+            out = []
+            for p in paras:
+                want = max(12, int(len(p) * 0.7))
+                out.append((filler * (want // len(filler) + 1))[:want])
+            payload = json.dumps(
+                {"choices": [{"message": {"content": "\n\n".join(out)}}]}
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def log_message(self, *a):
+            pass
+
+    stub = http.server.ThreadingHTTPServer(("127.0.0.1", 0), StubHandler)
+    threading.Thread(target=stub.serve_forever, daemon=True).start()
+    api = "http://127.0.0.1:%d/v1" % stub.server_address[1]
+
+    no_api = raw("start_run", {"job_id": jid})
+    assert no_api.get("ok") is False and "api" in json.dumps(no_api), no_api
+    print("PASS R120 start_run without an endpoint refuses instead of guessing one")
+
+    j120 = tool("open_job", {"title": "driver-run", "source_text": SRC,
+                             "chunk_chars": 400})
+    run = tool("start_run", {"job_id": j120["job_id"], "api": api, "model": "stub"})
+    rid = run["run_id"]
+    assert run["state"] in ("running", "starting"), run
+    st, deadline = {}, time.time() + 90
+    while time.time() < deadline:
+        st = tool("run_status", {"run_id": rid})
+        if st.get("state") in ("finished", "failed", "stopped"):
+            break
+        time.sleep(0.2)
+    assert st.get("state") == "finished", st
+    assert st.get("done") and st.get("done") == st.get("total"), st
+    blob = json.dumps(st.get("summary") or st.get("export") or {},
+                      ensure_ascii=False).replace("\\\\", "\\")
+    paths = re.findall(r"[A-Za-z]:\\[^\"']+?\.(?:md|txt)", blob)
+    assert paths and Path(paths[0]).exists(), st.get("summary")
+    print("PASS R121 start_run drives a whole job end to end and exports it")
+
+    unknown = raw("run_status", {"run_id": "run-nope"})
+    assert unknown.get("ok") is False and unknown.get("error") == "unknown run_id", unknown
+    print("PASS R122 run_status on an unknown run answers instead of crashing")
+
+    stub.shutdown()
 
     proc.terminate()
 
