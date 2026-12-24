@@ -2446,6 +2446,118 @@ def main():
     assert st_b.get("state") == "failed", st_b
     assert "another runner" in json.dumps(st_b, ensure_ascii=False), st_b
     print("PASS R128 a dead runner's claim is taken over, a live one is respected")
+
+    # R129: one paragraph that will not translate must not end the book. The
+    # endpoint answers with nothing for whichever chunk holds the marker, the
+    # driver spends that chunk's attempts, walks past it, and still translates
+    # and exports the rest — a hole the export header can show beats a run that
+    # dies because one paragraph came back empty.
+    poisoned = ("The keeper wrote down every ship that passed the light.\n\n"
+                "ZZMARKER nobody ever explained why this paragraph "
+                "refused to come back in Chinese.\n\n"
+                "The last entry was written in a hand nobody could read.")
+
+    class EmptyHandler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            n = int(self.headers.get("Content-Length") or 0)
+            body = json.loads(self.rfile.read(n).decode("utf-8"))
+            prompt = body["messages"][-1]["content"]
+            if "ZZMARKER" in prompt:
+                content = ""
+            else:
+                filler = "这是测试译文段落，用来验证后台驱动循环把每一块都收下。"
+                content = "\n\n".join(
+                    (filler * (max(12, int(len(p) * 0.7)) // len(filler) + 1))[
+                        :max(12, int(len(p) * 0.7))]
+                    for p in stub_paras(prompt))
+            payload = json.dumps({"choices": [{"message": {"content": content}}]}
+                                 ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def log_message(self, *a):
+            pass
+
+    stub4 = http.server.ThreadingHTTPServer(("127.0.0.1", 0), EmptyHandler)
+    threading.Thread(target=stub4.serve_forever, daemon=True).start()
+    api4 = "http://127.0.0.1:%d/v1" % stub4.server_address[1]
+
+    j129 = tool("open_job", {"title": "one-bad-paragraph", "source_text": poisoned,
+                             "chunk_chars": 120})
+    run129 = tool("start_run", {"job_id": j129["job_id"], "api": api4, "model": "stub"})
+    st129, dl129 = {}, time.time() + 60
+    while time.time() < dl129:
+        st129 = tool("run_status", {"run_id": run129["run_id"]})
+        if st129.get("state") in ("finished", "failed", "stopped"):
+            break
+        time.sleep(0.2)
+    assert st129.get("state") == "finished", st129
+    j129d = json.loads((Path(TMP) / "state" / "jobs" / (j129["job_id"] + ".json")
+                        ).read_text(encoding="utf-8"))
+    total129 = len(j129d["chunks"])
+    holes = [s for s in (j129d.get("tries") or {}) if int(j129d["tries"][s]) >= 3]
+    assert total129 >= 2 and len(holes) == 1, (total129, holes)
+    assert j129d["rejects"][holes[0]][-1]["kinds"] == ["driver_failed"], j129d["rejects"]
+    assert len(j129d["translations"]) == total129 - 1, j129d["translations"].keys()
+    assert st129.get("done") == total129 - 1, st129
+    blob129 = json.dumps(st129.get("summary") or st129.get("export") or {},
+                         ensure_ascii=False).replace("\\\\", "\\")
+    paths129 = re.findall(r"[A-Za-z]:\\[^\"']+?\.(?:md|txt)", blob129)
+    assert paths129 and Path(paths129[0]).exists(), st129.get("summary")
+    stub4.shutdown()
+    print("PASS R129 a chunk that never comes back is abandoned, the book goes on")
+
+    # R130: the model is a swappable part. A 30B likes to answer inside a code
+    # fence with a 译文： label in front; neither may reach the stored text, or
+    # every later QC pass reads the wrapper as content.
+    class FencedHandler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            n = int(self.headers.get("Content-Length") or 0)
+            body = json.loads(self.rfile.read(n).decode("utf-8"))
+            prompt = body["messages"][-1]["content"]
+            filler = "这是测试译文段落，用来验证后台驱动循环把每一块都收下。"
+            pieces = []
+            for p in stub_paras(prompt):
+                want = max(12, int(len(p) * 0.7))
+                pieces.append("译文：\n```\n" + (filler * (want // len(filler) + 1))[:want]
+                              + "\n```")
+            payload = json.dumps({"choices": [{"message": {"content":
+                                                          "\n\n".join(pieces)}}]}
+                                 ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def log_message(self, *a):
+            pass
+
+    stub5 = http.server.ThreadingHTTPServer(("127.0.0.1", 0), FencedHandler)
+    threading.Thread(target=stub5.serve_forever, daemon=True).start()
+    j130 = tool("open_job", {"title": "fenced-answers", "source_text": SRC,
+                             "chunk_chars": 400})
+    run130 = tool("start_run", {"job_id": j130["job_id"],
+                                "api": "http://127.0.0.1:%d/v1" % stub5.server_address[1],
+                                "model": "stub"})
+    st130, dl130 = {}, time.time() + 90
+    while time.time() < dl130:
+        st130 = tool("run_status", {"run_id": run130["run_id"]})
+        if st130.get("state") in ("finished", "failed", "stopped"):
+            break
+        time.sleep(0.2)
+    assert st130.get("state") == "finished", st130
+    j130d = json.loads((Path(TMP) / "state" / "jobs" / (j130["job_id"] + ".json")
+                        ).read_text(encoding="utf-8"))
+    body130 = "\n\n".join(t["text"] for t in j130d["translations"].values())
+    assert "```" not in body130 and "译文：" not in body130, body130[:300]
+    assert j130d["translations"], j130d
+    stub5.shutdown()
+    print("PASS R130 a fence-wrapping model does not leak its wrapper into the text")
+
     stub2.shutdown()
 
     stub.shutdown()

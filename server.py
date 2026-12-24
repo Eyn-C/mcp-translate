@@ -4289,20 +4289,29 @@ PARA_MAX_CHARS = 2600      # one request per sentence group for a huge paragraph
 _ECHO_HEADS = ("正文里不出现英文单词", "人名、地名、机构名、自造词按读音音译",
                "保持原文的段落数量", "翻译要求：", "将以下文本翻译为",
                "将下面这一段翻译为", "参考下面的", "【", "[[", "上文末尾")
+_LABEL_HEADS = ("译文：", "译文:", "中文：", "中文:", "翻译：", "翻译:",
+                "Translation:", "translation:", "Chinese:", "中文译文")
 
 
 def _strip_echo(text: str) -> str:
-    """Drop an instruction line the model repeated in front of its translation."""
+    """Drop what a model puts in front of its translation: a repeated instruction
+    line, a code fence, or a bare label like 译文：. Swapping the model must not
+    mean teaching the server a new set of habits."""
     lines = (text or "").split("\n")
     while lines:
         head = lines[0].strip()
-        if not head:
+        if not head or head.startswith("```"):
             lines.pop(0)
             continue
         if any(head.startswith(s) for s in _ECHO_HEADS):
             lines.pop(0)
             continue
+        if len(head) <= 10 and any(head.startswith(s) for s in _LABEL_HEADS):
+            lines.pop(0)          # 译文： / Translation: on its own line
+            continue
         break
+    while lines and (not lines[-1].strip() or lines[-1].strip().startswith("```")):
+        lines.pop()
     return "\n".join(lines).strip()
 
 
@@ -4526,6 +4535,22 @@ def _fix_text(value) -> str:
     return "；".join(p for p in parts if p)
 
 
+def _abandon_chunk(job_id: str, seq: int, reason: str) -> None:
+    """No text ever came back for this chunk. Do not stop the book: spend its
+    attempts, record why, and let the cursor walk past it. A hole that shows up
+    in job_status beats a run that dies at chapter three because one paragraph
+    would not translate."""
+    job, err = _resolve_job(job_id)
+    if err:
+        return
+    job.setdefault("tries", {})[str(seq)] = MAX_ATTEMPTS
+    job.setdefault("rejects", {}).setdefault(str(seq), []).append({
+        "at": time.strftime("%Y-%m-%dT%H:%M:%S"), "level": "error",
+        "kinds": ["driver_failed"], "chars": 0, "paras": 0,
+        "note": (reason or "chunk did not settle")[:400]})
+    _write(job)
+
+
 def run_job(job_id: str = "", *, api: str = "", model: str = "",
             target_lang: str = "zh-CN", style_guide: str = "",
             system_prompt: str = "", max_tries: int = DRIVER_TRIES, limit: int = 0,
@@ -4572,6 +4597,7 @@ def run_job(job_id: str = "", *, api: str = "", model: str = "",
 
     target = _target_name(target_lang)
     accepted = 0
+    closed = 0                  # consecutive chunks that produced no text at all
     last_error = ""
     started = time.time()
     try:
@@ -4614,35 +4640,35 @@ def run_job(job_id: str = "", *, api: str = "", model: str = "",
                             "accepted": accepted,
                             "secs": round(time.time() - started, 1)}
                 t0 = time.time()
-                if by_para:
-                    # paragraphs already settled earlier stay put; a refusal names
-                    # the paragraphs it wants redone, so redo only those
-                    if para_texts is None or not any(para_texts):
-                        para_texts, only = [None] * len(paras), None
+                try:
+                    if by_para:
+                        # paragraphs already settled earlier stay put; a refusal names
+                        # the paragraphs it wants redone, so redo only those
+                        if para_texts is None or not any(para_texts):
+                            para_texts, only = [None] * len(paras), None
+                        else:
+                            only = _fix_para_indices(last_error) or None
+                        para_texts, state = _translate_paras(
+                            paras, glossary, chunk.get("prev_tail", ""), target,
+                            style_guide, system_prompt, api, model, opts, stop, emit,
+                            texts=para_texts, only=only, fix=last_error)
+                        if state.get("stopped"):
+                            return {"ok": True, "stopped": True, "job_id": jid,
+                                    "accepted": accepted,
+                                    "secs": round(time.time() - started, 1)}
+                        if not state.get("ok"):
+                            last_error = str(state.get("error") or "paragraph failed")
+                            emit("error", attempt=attempt, error=last_error)
+                            continue
+                        text = "\n\n".join(para_texts)   # de-echoed per paragraph
                     else:
-                        only = _fix_para_indices(last_error) or None
-                    para_texts, state = _translate_paras(
-                        paras, glossary, chunk.get("prev_tail", ""), target,
-                        style_guide, system_prompt, api, model, opts, stop, emit,
-                        texts=para_texts, only=only, fix=last_error)
-                    if state.get("stopped"):
-                        return {"ok": True, "stopped": True, "job_id": jid,
-                                "accepted": accepted,
-                                "secs": round(time.time() - started, 1)}
-                    if not state.get("ok"):
-                        last_error = str(state.get("error") or "paragraph failed")
-                        emit("error", attempt=attempt, error=last_error)
-                        continue
-                    text = "\n\n".join(para_texts)   # already de-echoed per paragraph
-                else:
-                    try:
                         text = _driver_call(api, model, prompt, opts)
-                    except Exception as exc:        # noqa: BLE001 — any transport fault
-                        last_error = "%s: %s" % (type(exc).__name__, exc)
-                        emit("error", attempt=attempt, error=last_error)
-                        time.sleep(2)
-                        continue
-                    text = _strip_echo(text)
+                        text = _strip_echo(text)
+                except Exception as exc:      # noqa: BLE001 — a bug must not kill the book
+                    last_error = "driver: %s: %s" % (type(exc).__name__, exc)
+                    emit("error", attempt=attempt, error=last_error)
+                    time.sleep(2)
+                    continue
                 if not text.strip():
                     last_error = "empty translation"
                     emit("error", attempt=attempt, error=last_error)
@@ -4672,10 +4698,28 @@ def run_job(job_id: str = "", *, api: str = "", model: str = "",
                                  + "\n请逐条改正后重新输出这一整块的译文，只输出译文。")
 
             if not settled:
-                return {"ok": False, "job_id": jid, "accepted": accepted,
-                        "error": last_error or "chunk did not settle",
-                        "hint": "下一轮用 --resume / start_run 继续同一块",
-                        "secs": round(time.time() - started, 1)}
+                # The book does not stop for one chunk. Spend its attempts, say
+                # why, and walk on; three of these in a row means the endpoint
+                # itself is gone, which is worth stopping for.
+                seq_ab, terr = _parse_ticket(job, ticket)
+                if terr is not None:
+                    return {"ok": False, "job_id": jid, "accepted": accepted,
+                            "error": last_error or "chunk did not settle",
+                            "hint": "下一轮用 --resume / start_run 继续同一块",
+                            "secs": round(time.time() - started, 1)}
+                _abandon_chunk(jid, seq_ab, last_error)
+                closed += 1
+                emit("abandoned", seq=seq_ab, reason=(last_error or "")[:200],
+                     consecutive=closed)
+                if closed >= 3:
+                    return {"ok": False, "job_id": jid, "accepted": accepted,
+                            "error": last_error or "chunk did not settle",
+                            "hint": "连续三块都没有产出文本，更可能是端点或模型断了，"
+                                    "查一下服务再 --resume",
+                            "abandoned": [seq_ab],
+                            "secs": round(time.time() - started, 1)}
+                continue
+            closed = 0
             if limit and accepted >= limit:
                 return {"ok": True, "job_id": jid, "accepted": accepted,
                         "limit": limit, "secs": round(time.time() - started, 1)}
