@@ -1272,6 +1272,32 @@ def _mentions(text: str, term: str) -> bool:
     return _contains_term(text, term)
 
 
+_NAME_STOP_BEFORE = {
+    "the", "a", "an", "in", "of", "and", "or", "at", "on", "for", "to", "with",
+    "from", "but", "by", "as", "is", "was", "were", "his", "her", "their",
+    "our", "this", "that", "these", "those", "said", "says", "about", "near",
+    "into", "over", "under", "after", "before", "towards", "toward", "than",
+}
+
+
+def _name_part_only(text: str, term: str) -> bool:
+    """Every mention is glue inside a longer name, so demanding its own
+    rendering would make the book worse: `Park Lane` is a street (帕克巷), not a
+    person called Lane; `Western Europe` is 西欧, not Europe. Sentence-initial
+    words ("The", "In", …) never count as the longer name."""
+    if not term or not re.search(r"[A-Za-z]", term):
+        return False
+    pat = re.compile(r"(?<![A-Za-z0-9])" + re.escape(term) + r"(?![A-Za-z0-9])")
+    seen = False
+    for m in pat.finditer(text or ""):
+        seen = True
+        before = (text or "")[max(0, m.start() - 32):m.start()]
+        mm = re.search(r"([A-Z][\w'\-]*)\s+$", before)
+        if not mm or mm.group(1).lower() in _NAME_STOP_BEFORE:
+            return False            # at least one standalone use: the term counts
+    return seen
+
+
 def _count_mentions(text: str, term: str) -> int:
     """How many times does this text really use `term`? Same casing and
     word-boundary rule as `_mentions`: "strangers" is not a mention of Ranger,
@@ -1355,6 +1381,8 @@ def _qc(src_paras: list[str], trans: str, glossary: dict, target_lang: str,
             continue
         if _nested_only(src_joined, term, glossary):
             continue
+        if _name_part_only(src_joined, term):
+            continue        # Park Lane / Western Europe: part of a longer name
         senses = _senses(senses_map, term)
         if any(_term_rendered(trans, term, x["rendering"], renderings) for x in senses):
             continue
@@ -1365,7 +1393,8 @@ def _qc(src_paras: list[str], trans: str, glossary: dict, target_lang: str,
                           f"{len(senses)} renderings is in the translation",
                 "term": term, "expected": senses[0]["rendering"],
                 "senses": senses,
-                "para_index": [i for i, p in enumerate(src_paras) if _mentions(p, term)],
+                "para_index": [i for i, p in enumerate(src_paras)
+                               if _mentions(p, term) and not _name_part_only(p, term)],
             })
             continue
         if _term_rendered(trans, term, str(tgt), renderings):
@@ -1381,7 +1410,10 @@ def _qc(src_paras: list[str], trans: str, glossary: dict, target_lang: str,
         # it; a hint that said "patch_chunk" sent a model off writing scripts to
         # do a thing the server would always refuse. Each caller says how to act:
         # a refused chunk is re-delivered whole, an accepted one is patched.
-        where = [i for i, p in enumerate(src_paras) if _mentions(p, term)]
+        where = [i for i, p in enumerate(src_paras)
+                 if _mentions(p, term) and not _name_part_only(p, term)]
+        if not where:
+            continue
         inside = _covering(trans, str(tgt), renderings)
         findings.append({
             # a rendering the server guessed once is a hint, not a contract: it
@@ -1579,10 +1611,29 @@ def _term_rendered(trans: str, term: str, tgt: str, others=None) -> bool:
         if not (others and not _LATIN_WORD.search(tgt)
                 and _covered(trans, tgt, others) >= trans.count(tgt)):
             return True
+    for alt in _rendering_alternatives(tgt):
+        if _contains_term(trans, alt):
+            return True
     if _is_possessive(term):
         base = _base_rendering(tgt)
         return bool(base) and _contains_term(trans, base)
     return False
+
+
+def _rendering_alternatives(tgt: str) -> list[str]:
+    """"福特的／福特（主义）" is one decision with two allowed spellings, not a
+    string to match literally. The audit has always been allowed to write that
+    shape, so QC has to read it: otherwise a correct 福特式的 is refused twice and
+    the chunk is force-accepted over a slash."""
+    if not tgt or not re.search(r"[／/（(]", tgt):
+        return []
+    out: list[str] = []
+    for part in re.split(r"[／/]", tgt):
+        bare = re.sub(r"[（(].*?[）)]", "", part).strip()
+        for cand in (bare, part.strip()):
+            if len(cand) >= 2 and cand != tgt and cand not in out:
+                out.append(cand)
+    return out
 
 
 # Characters that turn "a name plus the next word" into an ordinary phrase
@@ -2250,6 +2301,14 @@ def open_job(title: str, source_text: str = "", source_path: str = "",
                            note="unfinished job for this same source resumed "
                                 f"(stored title: {data.get('title')!r})",
                            pause_every=pause_every)
+
+    # A new book inherits the account-wide sheet, which by now also holds names
+    # from earlier books. Terms the CALLER named are a contract and stay; the
+    # ones that merely came along with the account are kept only if this source
+    # can use them — a term that never appears cannot help the translator, and
+    # every extra entry is one more demand QC can get wrong.
+    if seed:
+        seed = {k: v for k, v in seed.items() if k in asked or _mentions(text, k)}
 
     chunks = build_chunks(text, chunk_chars)
     now = time.strftime("%Y-%m-%dT%H:%M:%S")
@@ -4172,7 +4231,7 @@ DRIVER_TRIES = 3
 _RUNS: dict[str, dict] = {}
 _RUN_STOPS: dict[str, threading.Event] = {}
 _RUNS_LOCK = threading.Lock()
-_RUNNER_STALE_SECS = 6 * 3600     # a claim older than this is a crashed runner
+_RUNNER_STALE_SECS = 20 * 60      # heartbeat gap that means the runner died
 
 
 def _target_name(code: str) -> str:
@@ -4307,6 +4366,29 @@ def _fix_para_indices(fix: str) -> list[int]:
     return sorted(set(out))
 
 
+def _try_piece(piece: str, glossary: dict, prev_src: str, target: str,
+               style_guide: str, system_prompt: str, api: str, model: str,
+               opts: dict, stop, emit, fix: str) -> str:
+    """One piece, up to DRIVER_TRIES tries. '' means it never came back."""
+    for attempt in range(1, DRIVER_TRIES + 1):
+        if stop is not None and stop.is_set():
+            return ""
+        try:
+            txt = _driver_call(api, model,
+                               _para_prompt(piece, glossary, prev_src, target,
+                                            style_guide, system_prompt, fix),
+                               opts)
+        except Exception as exc:            # noqa: BLE001 — any transport fault
+            emit("error", attempt=attempt, error="%s: %s" % (type(exc).__name__, exc))
+            time.sleep(2)
+            continue
+        txt = _strip_echo(txt)
+        if txt.strip():
+            return txt.strip()
+        emit("error", attempt=attempt, error="empty translation")
+    return ""
+
+
 def _translate_paras(paras: list[str], glossary: dict, prev_tail: str, target: str,
                      style_guide: str, system_prompt: str, api: str, model: str,
                      opts: dict, stop, emit, texts=None, only=None, fix: str = ""):
@@ -4321,28 +4403,21 @@ def _translate_paras(paras: list[str], glossary: dict, prev_tail: str, target: s
         prev_src = paras[n - 1][-200:] if n else (prev_tail or "")[-200:]
         pieces, got = _verses(paras[n]), []
         for piece in pieces:
-            txt = ""
-            for attempt in range(1, DRIVER_TRIES + 1):
-                if stop is not None and stop.is_set():
-                    return texts, {"ok": True, "stopped": True}
-                try:
-                    txt = _driver_call(api, model,
-                                       _para_prompt(piece, glossary, prev_src, target,
-                                                    style_guide, system_prompt, fix),
-                                       opts)
-                except Exception as exc:        # noqa: BLE001 — any transport fault
-                    emit("error", attempt=attempt,
-                         error="%s: %s" % (type(exc).__name__, exc))
-                    time.sleep(2)
-                    continue
-                txt = _strip_echo(txt)
-                if txt.strip():
-                    break
-                emit("error", attempt=attempt, error="empty translation")
-            if not (txt or "").strip():
-                return texts, {"ok": False,
-                               "error": "第 %d 段始终没有译文" % n}
-            got.append(re.sub(r"\n{2,}", " ", txt.strip()))
+            txt = _try_piece(piece, glossary, prev_src, target, style_guide,
+                             system_prompt, api, model, opts, stop, emit, fix)
+            if not txt:
+                # last resort before giving up on the chunk: sentence by sentence.
+                # A stub that cannot swallow 2k chars at once still answers 80.
+                sents = [s for s in re.split(r"(?<=[.!?。！？…])\s+", piece) if s.strip()]
+                if len(sents) < 2:
+                    return texts, {"ok": False, "error": "第 %d 段始终没有译文" % n}
+                txt = "".join(
+                    _try_piece(s, glossary, prev_src, target, style_guide,
+                               system_prompt, api, model, opts, stop, emit, fix)
+                    for s in sents)
+                if not txt.strip():
+                    return texts, {"ok": False, "error": "第 %d 段始终没有译文" % n}
+            got.append(re.sub(r"\n{2,}", " ", txt))
         texts[n] = " ".join(got) if len(got) > 1 else got[0]
         emit("para", index=n, total=len(paras), chars=len(texts[n]))
     return texts, {"ok": True}
@@ -4403,6 +4478,26 @@ def _release_runner(job_id: str) -> None:
         _runner_path(job_id).unlink(missing_ok=True)
     except OSError:
         pass
+
+
+def _touch_runner(job_id: str) -> bool:
+    """Heartbeat. A crash used to lock the book out until the six-hour stamp ran
+    out, which for a long run is exactly when you want to resume it. The claim
+    now only counts as held while the holder keeps stamping it — and if someone
+    else has stamped it since, this loop stops instead of fighting over the file."""
+    path = _runner_path(job_id)
+    try:
+        held = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        held = {}
+    if held.get("pid") not in (None, os.getpid()):
+        return False
+    try:
+        path.write_text(json.dumps({"pid": os.getpid(), "ts": time.time()}),
+                        encoding="utf-8")
+    except OSError:
+        pass
+    return True
 
 
 def _fix_text(value) -> str:
@@ -4487,6 +4582,11 @@ def run_job(job_id: str = "", *, api: str = "", model: str = "",
             chunk = pull_chunk(jid)
             if not chunk.get("ok"):
                 return {"ok": False, "job_id": jid, **chunk}
+            if not _touch_runner(jid):      # still alive, still mine
+                return {"ok": False, "job_id": jid, "accepted": accepted,
+                        "error": "this job is now held by another runner",
+                        "hint": "另有一个进程（客户端或命令行）接手了这本书，"
+                                "本循环已停手，不会两边重复写"}
             if chunk.get("finished"):
                 emit("finished", progress=chunk.get("progress"),
                      export=chunk.get("export"))

@@ -2372,6 +2372,80 @@ def main():
     assert len(ParaHandler.calls) == 4, ParaHandler.calls  # 3 段 + 只重做第 2 段
     stub3.shutdown()
     print("PASS R125 the driver asks one paragraph at a time, retrying only that one")
+
+    # R126: a term that only ever appears inside a longer name is not a demand.
+    # `Park Lane` is a street, `Western Europe` is 西欧 — insisting on 莱恩 / 欧洲
+    # there makes the book worse and, because the model cannot comply, burns the
+    # retries and force-accepts the chunk.
+    j126 = tool("open_job", {"title": "name-inside-name",
+                             "source_text": "They drove down Park Lane to the hospital "
+                                            "in Western Europe.\n\n"
+                                            "A later paragraph mentions Europe on its own.",
+                             "glossary": {"Lane": "莱恩", "Europe": "欧洲"}})
+    p126 = tool("pull_chunk", {"job_id": j126["job_id"]})
+    d126 = tool("deliver", {"job_id": j126["job_id"], "ticket": p126["ticket"],
+                            "text": "他们沿帕克巷开车去了西欧的一家医院。\n\n"
+                                    "后面一段单独提到了欧洲。"})
+    assert d126.get("accepted") is True, d126
+    j126b = tool("open_job", {"title": "name-alone",
+                              "source_text": "Europe lay far away that winter.",
+                              "glossary": {"Europe": "欧洲"}})
+    p126b = tool("pull_chunk", {"job_id": j126b["job_id"]})
+    d126b = tool("deliver", {"job_id": j126b["job_id"], "ticket": p126b["ticket"],
+                             "text": "那年冬天，远方很遥远。"})
+    assert d126b.get("accepted") is not True, d126b
+    assert "Europe" in json.dumps(d126b, ensure_ascii=False), d126b
+    print("PASS R126 a term inside a longer name is not demanded, alone it still is")
+
+    # R127: a new book inherits the account sheet, but only the entries its own
+    # source can use; what the caller named is a contract and stays.
+    gfile = Path(TMP) / "state" / "glossary.json"
+    gfile.write_text(json.dumps({"terms": {"Winters": "温特斯", "Foster": "福斯特"},
+                                 "auto": []}, ensure_ascii=False), encoding="utf-8")
+    j127 = tool("open_job", {"title": "inherit-prune",
+                             "source_text": "Foster walked in.\n\nNobody else came.",
+                             "glossary": {"Declared": "戴克"}})
+    job127 = None
+    for f in (Path(TMP) / "state" / "jobs").glob("*.json"):
+        try:
+            cand = json.loads(f.read_text(encoding="utf-8"))
+        except ValueError:
+            continue
+        if cand.get("id") == j127["job_id"]:
+            job127 = cand
+            break
+    g127 = (job127 or {}).get("glossary") or {}
+    assert g127.get("Foster") == "福斯特", g127
+    assert "Winters" not in g127, g127          # 这本书里根本不会出现
+    assert g127.get("Declared") == "戴克", g127  # 调用方点名的照留
+    print("PASS R127 an inherited term the source never uses is not carried in")
+
+    # R128: the runner claim is a heartbeat, not a stamp. A claim left behind by
+    # a crash is taken over; a live one is respected.
+    jh = tool("open_job", {"title": "heartbeat", "source_text": SRC, "chunk_chars": 400})
+    (Path(TMP) / "state" / "jobs" / (jh["job_id"] + ".runner")).write_text(
+        json.dumps({"pid": 999999, "ts": time.time() - 3600}), encoding="utf-8")
+    run_h = tool("start_run", {"job_id": jh["job_id"], "api": api, "model": "stub"})
+    st_h, dl_h = {}, time.time() + 90
+    while time.time() < dl_h:
+        st_h = tool("run_status", {"run_id": run_h["run_id"]})
+        if st_h.get("state") in ("finished", "failed", "stopped"):
+            break
+        time.sleep(0.2)
+    assert st_h.get("state") == "finished", st_h
+    jhb = tool("open_job", {"title": "heartbeat-held", "source_text": SRC + "\n\n" + SRC})
+    (Path(TMP) / "state" / "jobs" / (jhb["job_id"] + ".runner")).write_text(
+        json.dumps({"pid": 999999, "ts": time.time()}), encoding="utf-8")
+    run_b = tool("start_run", {"job_id": jhb["job_id"], "api": api, "model": "stub"})
+    st_b, dl_b = {}, time.time() + 60
+    while time.time() < dl_b:
+        st_b = tool("run_status", {"run_id": run_b["run_id"]})
+        if st_b.get("state") in ("finished", "failed", "stopped"):
+            break
+        time.sleep(0.2)
+    assert st_b.get("state") == "failed", st_b
+    assert "another runner" in json.dumps(st_b, ensure_ascii=False), st_b
+    print("PASS R128 a dead runner's claim is taken over, a live one is respected")
     stub2.shutdown()
 
     stub.shutdown()
