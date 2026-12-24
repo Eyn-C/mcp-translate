@@ -2178,14 +2178,23 @@ def main():
     import threading
     import time
 
+    def stub_source(prompt: str) -> str:
+        """The driver asks one paragraph at a time now; an older prompt hands the
+        whole chunk after a fixed line. Read either shape."""
+        if "只输出译文：" in prompt:
+            return prompt.split("只输出译文：", 1)[1].strip()
+        src = prompt.split("不要额外解释：", 1)[-1]
+        return src.split("\n\n上一次的译文被拒收", 1)[0].strip()
+
+    def stub_paras(prompt: str) -> list:
+        return [p.strip() for p in re.split(r"\n\s*\n", stub_source(prompt)) if p.strip()]
+
     class StubHandler(http.server.BaseHTTPRequestHandler):
         def do_POST(self):
             n = int(self.headers.get("Content-Length") or 0)
             body = json.loads(self.rfile.read(n).decode("utf-8"))
             prompt = body["messages"][-1]["content"]
-            source = prompt.split("不要额外解释：", 1)[-1]
-            source = source.split("\n\n上一次的译文被拒收", 1)[0].strip()
-            paras = [p.strip() for p in re.split(r"\n\s*\n", source) if p.strip()]
+            paras = stub_paras(prompt)
             filler = "这是测试译文段落，用来验证后台驱动循环把每一块都收下。"
             out = []
             for p in paras:
@@ -2266,10 +2275,8 @@ def main():
             n = int(self.headers.get("Content-Length") or 0)
             body = json.loads(self.rfile.read(n).decode("utf-8"))
             prompt = body["messages"][-1]["content"]
-            source = prompt.split("不要额外解释：", 1)[-1]
-            source = source.split("\n\n上一次的译文被拒收", 1)[0].strip()
-            paras = [p.strip() for p in re.split(r"\n\s*\n", source) if p.strip()]
-            if "上一次的译文被拒收" not in prompt:
+            paras = stub_paras(prompt)
+            if "上一次的译文被拒收" not in prompt and "要改的地方" not in prompt:
                 out = ["This line stayed in English on purpose." for _ in paras]
             else:
                 filler = "这是改正之后的译文段落，用来证明被拒之后还能接着跑。"
@@ -2304,6 +2311,67 @@ def main():
     assert st4.get("state") == "finished", st4
     assert st4.get("done") == st4.get("total"), st4
     print("PASS R124 a refusal's list-shaped fix is folded back and the run survives")
+
+    # R125: one request per paragraph. A model that likes to merge paragraphs can
+    # no longer change the block's paragraph count, and a refusal only redoes the
+    # paragraph it named instead of the whole block.
+    class ParaHandler(http.server.BaseHTTPRequestHandler):
+        calls = []
+
+        def do_POST(self):
+            n = int(self.headers.get("Content-Length") or 0)
+            body = json.loads(self.rfile.read(n).decode("utf-8"))
+            prompt = body["messages"][-1]["content"]
+            src = stub_source(prompt)
+            ParaHandler.calls.append(src[:30])
+            if "taxicopter" in src and "要改的地方" not in prompt:
+                txt = "这一段里留着 taxicopter 没译。"
+            else:
+                txt = "这是按段译出的中文，段落边界由程序决定，不靠模型守格式。"
+            payload = json.dumps(
+                {"choices": [{"message": {"content": txt}}]}
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def log_message(self, *a):
+            pass
+
+    para_src = ("First paragraph about the hatchery.\n\n"
+                "Second one mentions the taxicopter ride home.\n\n"
+                "Third paragraph closes the scene.")
+    stub3 = http.server.ThreadingHTTPServer(("127.0.0.1", 0), ParaHandler)
+    threading.Thread(target=stub3.serve_forever, daemon=True).start()
+    api3 = "http://127.0.0.1:%d/v1" % stub3.server_address[1]
+    j125 = tool("open_job", {"title": "paragraph-unit", "source_text": para_src,
+                             "chunk_chars": 4000})
+    run5 = tool("start_run", {"job_id": j125["job_id"], "api": api3, "model": "stub"})
+    st5, deadline5 = {}, time.time() + 60
+    while time.time() < deadline5:
+        st5 = tool("run_status", {"run_id": run5["run_id"]})
+        if st5.get("state") in ("finished", "failed", "stopped"):
+            break
+        time.sleep(0.2)
+    assert st5.get("state") == "finished", st5
+    job125 = None
+    for f in (Path(TMP) / "state" / "jobs").glob("*.json"):
+        try:
+            cand = json.loads(f.read_text(encoding="utf-8"))
+        except ValueError:            # R10 leaves a corrupt file behind on purpose
+            continue
+        if cand.get("id") == j125["job_id"]:
+            job125 = cand
+            break
+    assert job125 is not None, j125
+    txt125 = job125["translations"]["0"]["text"]
+    assert len([p for p in txt125.split("\n\n") if p.strip()]) == 3, txt125
+    assert not job125["translations"]["0"].get("forced"), job125["translations"]["0"]
+    assert len(ParaHandler.calls) == 4, ParaHandler.calls  # 3 段 + 只重做第 2 段
+    stub3.shutdown()
+    print("PASS R125 the driver asks one paragraph at a time, retrying only that one")
     stub2.shutdown()
 
     stub.shutdown()

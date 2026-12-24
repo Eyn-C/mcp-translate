@@ -4219,6 +4219,135 @@ def _driver_prompt(chunk: str, glossary: dict, prev_tail: str, target: str,
     return "\n".join(parts)
 
 
+# A translation model is bad at *keeping a formatting contract*: asked for one
+# chunk it happily merges two paragraphs, splits one into three, or echoes the
+# instruction line in front of the text. Asked for a single paragraph it never
+# gets the chance. So the driver defaults to paragraph-at-a-time and the
+# paragraph structure is decided here, in code, not by the model.
+PARA_MODE = os.environ.get("MCP_TRANSLATE_UNIT", "paragraph").strip().lower() != "chunk"
+PARA_MAX_CHARS = 2600      # one request per sentence group for a huge paragraph
+
+_ECHO_HEADS = ("正文里不出现英文单词", "人名、地名、机构名、自造词按读音音译",
+               "保持原文的段落数量", "翻译要求：", "将以下文本翻译为",
+               "将下面这一段翻译为", "参考下面的", "【", "[[", "上文末尾")
+
+
+def _strip_echo(text: str) -> str:
+    """Drop an instruction line the model repeated in front of its translation."""
+    lines = (text or "").split("\n")
+    while lines:
+        head = lines[0].strip()
+        if not head:
+            lines.pop(0)
+            continue
+        if any(head.startswith(s) for s in _ECHO_HEADS):
+            lines.pop(0)
+            continue
+        break
+    return "\n".join(lines).strip()
+
+
+def _split_paras(text: str) -> list[str]:
+    return [p for p in (text or "").split("\n\n") if p.strip()]
+
+
+def _verses(para: str) -> list[str]:
+    """A 7k-char paragraph in one request gets truncated or summarized away, so
+    cut it at sentence ends. The pieces are still ONE paragraph, joined back."""
+    if len(para) <= PARA_MAX_CHARS:
+        return [para]
+    sents = re.split(r"(?<=[.!?。！？…”])\s+", para)
+    out, cur = [], ""
+    for s in sents:
+        if cur and len(cur) + len(s) + 1 > PARA_MAX_CHARS:
+            out.append(cur)
+            cur = s
+        else:
+            cur = (cur + " " + s).strip() if cur else s
+    if cur:
+        out.append(cur)
+    return out
+
+
+def _para_prompt(para: str, glossary: dict, prev_src: str, target: str,
+                 style_guide: str, system_prompt: str, fix: str = "") -> str:
+    parts: list[str] = []
+    if glossary:
+        parts.append("参考下面的译名：")
+        parts.extend("%s 译成 %s" % (k, v) for k, v in glossary.items())
+        parts.append("")
+    rules = ["正文里不出现英文单词、英文缩写或拉丁字母",
+             "人名、地名、机构名、自造词按读音音译，首次出现可用括号补出原词",
+             "只输出这一段的中文译文，不加解释、不加小标题"]
+    if (style_guide or "").strip():
+        rules.insert(0, "译文风格：%s" % style_guide.strip())
+    parts.append("翻译要求：" + "；".join(rules) + "。")
+    if (prev_src or "").strip():
+        parts.extend(["", "上文末尾（仅供衔接语气，不要翻译）：", prev_src.strip()])
+    if (system_prompt or "").strip():
+        parts.extend(["", system_prompt.strip()])
+    if (fix or "").strip():
+        parts.extend(["", "上一版这段译文没通过检查，要改的地方：" + fix.strip()])
+    parts.extend(["", "将下面这一段翻译为%s，只输出译文：" % target, "", para])
+    return "\n".join(parts)
+
+
+_FIX_PARA_RE = re.compile(r"第\s*\[([0-9,\s]+)\]\s*段")
+
+
+def _fix_para_indices(fix: str) -> list[int]:
+    """Our own refusal wording names paragraphs as `第 [19, 28] 段`. Reread it so a
+    retry only has to redo the paragraphs that failed, not the whole chunk."""
+    out: list[int] = []
+    for m in _FIX_PARA_RE.finditer(fix or ""):
+        for tok in m.group(1).split(","):
+            tok = tok.strip()
+            if tok.isdigit():
+                out.append(int(tok))
+    return sorted(set(out))
+
+
+def _translate_paras(paras: list[str], glossary: dict, prev_tail: str, target: str,
+                     style_guide: str, system_prompt: str, api: str, model: str,
+                     opts: dict, stop, emit, texts=None, only=None, fix: str = ""):
+    """One request per paragraph; `texts` carries what earlier attempts already
+    produced, so a retry only redoes the paragraphs named in the refusal."""
+    texts = list(texts) if texts else [None] * len(paras)
+    idxs = list(range(len(paras))) if only is None else \
+        [i for i in only if 0 <= i < len(paras)]
+    for n in idxs:
+        if stop is not None and stop.is_set():
+            return texts, {"ok": True, "stopped": True}
+        prev_src = paras[n - 1][-200:] if n else (prev_tail or "")[-200:]
+        pieces, got = _verses(paras[n]), []
+        for piece in pieces:
+            txt = ""
+            for attempt in range(1, DRIVER_TRIES + 1):
+                if stop is not None and stop.is_set():
+                    return texts, {"ok": True, "stopped": True}
+                try:
+                    txt = _driver_call(api, model,
+                                       _para_prompt(piece, glossary, prev_src, target,
+                                                    style_guide, system_prompt, fix),
+                                       opts)
+                except Exception as exc:        # noqa: BLE001 — any transport fault
+                    emit("error", attempt=attempt,
+                         error="%s: %s" % (type(exc).__name__, exc))
+                    time.sleep(2)
+                    continue
+                txt = _strip_echo(txt)
+                if txt.strip():
+                    break
+                emit("error", attempt=attempt, error="empty translation")
+            if not (txt or "").strip():
+                return texts, {"ok": False,
+                               "error": "第 %d 段始终没有译文" % n}
+            got.append(re.sub(r"\n{2,}", " ", txt.strip()))
+        texts[n] = " ".join(got) if len(got) > 1 else got[0]
+        emit("para", index=n, total=len(paras), chars=len(texts[n]))
+    return texts, {"ok": True}
+
+
 def _driver_call(api: str, model: str, prompt: str, opts: dict) -> str:
     """One /chat/completions round trip. `opts` goes into the body as-is, so a
     llama.cpp server, vLLM, Ollama or a cloud API are all configured by
@@ -4371,8 +4500,12 @@ def run_job(job_id: str = "", *, api: str = "", model: str = "",
             glossary = chunk.get("glossary") or {}
             base = _driver_prompt(source, glossary, chunk.get("prev_tail", ""),
                                   target, style_guide, system_prompt)
+            paras = _split_paras(source) if PARA_MODE else []
+            by_para = len(paras) > 1
+            para_texts: list[str] | None = None
             emit("chunk", progress=chunk.get("progress"), chars=len(source),
-                 terms=len(glossary))
+                 terms=len(glossary), paras=len(paras) if by_para else 1,
+                 unit="paragraph" if by_para else "chunk")
             prompt = base
             settled = False
             for attempt in range(1, max_tries + 1):
@@ -4381,13 +4514,35 @@ def run_job(job_id: str = "", *, api: str = "", model: str = "",
                             "accepted": accepted,
                             "secs": round(time.time() - started, 1)}
                 t0 = time.time()
-                try:
-                    text = _driver_call(api, model, prompt, opts)
-                except Exception as exc:            # noqa: BLE001 — any transport fault
-                    last_error = "%s: %s" % (type(exc).__name__, exc)
-                    emit("error", attempt=attempt, error=last_error)
-                    time.sleep(2)
-                    continue
+                if by_para:
+                    # paragraphs already settled earlier stay put; a refusal names
+                    # the paragraphs it wants redone, so redo only those
+                    if para_texts is None or not any(para_texts):
+                        para_texts, only = [None] * len(paras), None
+                    else:
+                        only = _fix_para_indices(last_error) or None
+                    para_texts, state = _translate_paras(
+                        paras, glossary, chunk.get("prev_tail", ""), target,
+                        style_guide, system_prompt, api, model, opts, stop, emit,
+                        texts=para_texts, only=only, fix=last_error)
+                    if state.get("stopped"):
+                        return {"ok": True, "stopped": True, "job_id": jid,
+                                "accepted": accepted,
+                                "secs": round(time.time() - started, 1)}
+                    if not state.get("ok"):
+                        last_error = str(state.get("error") or "paragraph failed")
+                        emit("error", attempt=attempt, error=last_error)
+                        continue
+                    text = "\n\n".join(para_texts)   # already de-echoed per paragraph
+                else:
+                    try:
+                        text = _driver_call(api, model, prompt, opts)
+                    except Exception as exc:        # noqa: BLE001 — any transport fault
+                        last_error = "%s: %s" % (type(exc).__name__, exc)
+                        emit("error", attempt=attempt, error=last_error)
+                        time.sleep(2)
+                        continue
+                    text = _strip_echo(text)
                 if not text.strip():
                     last_error = "empty translation"
                     emit("error", attempt=attempt, error=last_error)
@@ -4506,6 +4661,9 @@ def start_run(job_id: str = "", title: str = "", source_path: str = "",
                 rec["last_error"] = ev.get("error") or ev.get("note", "")
             elif kind == "finished":
                 rec["export"] = ev.get("export")
+            if kind == "para":          # one event per paragraph: track, don't log
+                rec["last_para"] = ev.get("index")
+                return
             rec["log"].append({k: v for k, v in ev.items() if k != "export"})
             del rec["log"][:-20]
 

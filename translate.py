@@ -70,9 +70,14 @@ def printer(verbose: bool):
     def on_event(ev: dict) -> None:
         kind = ev.get("kind")
         if kind == "chunk":
-            print("[%s] 送模型 %d 字符、术语 %d 条" % (
-                ev.get("progress", "?"), ev.get("chars", 0), ev.get("terms", 0)),
-                flush=True)
+            if ev.get("unit") == "paragraph":
+                print("[%s] 送模型 %d 字符、%d 段、术语 %d 条（逐段翻）" % (
+                    ev.get("progress", "?"), ev.get("chars", 0),
+                    ev.get("paras", 0), ev.get("terms", 0)), flush=True)
+            else:
+                print("[%s] 送模型 %d 字符、术语 %d 条" % (
+                    ev.get("progress", "?"), ev.get("chars", 0),
+                    ev.get("terms", 0)), flush=True)
         elif kind == "accepted":
             print("  收下 %d 字符，%ss，进度 %s%s" % (
                 ev.get("chars", 0), ev.get("secs", "?"), ev.get("progress", "?"),

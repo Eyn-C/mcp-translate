@@ -63,6 +63,8 @@ stop_run(run_id="run-…")      # stops after the chunk in flight
 
 `start_run` returns at once and translates in a background thread. With `title`/`source_path` it opens the job first (that is where `chunk_chars` applies); with neither it continues the current unfinished job. One runner per job across processes — the CLI and a client cannot chew the same book twice.
 
+The driver asks **one paragraph at a time** by default: the chunk is only the accounting unit, paragraph boundaries belong to the program. A translation model is bad at keeping a formatting contract — handed a whole chunk it merges two paragraphs into one, splits one into three, or repeats the prompt's own rule line in front of the text; handed one paragraph it never gets the chance. Paragraph counts therefore always line up, and when a paragraph is refused the retry redoes only that paragraph (the server reads the paragraph number back out of its own refusal wording) — a second or two instead of the whole block. To go back to whole-chunk mode: `MCP_TRANSLATE_UNIT=chunk`.
+
 From a terminal — the same loop, printed:
 
 ```bash
