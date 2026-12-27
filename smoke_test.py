@@ -2428,31 +2428,42 @@ def main():
     print("PASS R127 an inherited term the source never uses is not carried in")
 
     # R128: the runner claim is a heartbeat, not a stamp. A claim left behind by
-    # a crash is taken over; a live one is respected.
+    # a crash is taken over — at once when the holder's process is gone, after
+    # the stale gap when the platform cannot say — and a live holder is respected.
+    def _run_until(run_id, seconds):
+        state, deadline = {}, time.time() + seconds
+        while time.time() < deadline:
+            state = tool("run_status", {"run_id": run_id})
+            if state.get("state") in ("finished", "failed", "stopped"):
+                break
+            time.sleep(0.2)
+        return state
+
     jh = tool("open_job", {"title": "heartbeat", "source_text": SRC, "chunk_chars": 400})
     (Path(TMP) / "state" / "jobs" / (jh["job_id"] + ".runner")).write_text(
         json.dumps({"pid": 999999, "ts": time.time() - 3600}), encoding="utf-8")
-    run_h = tool("start_run", {"job_id": jh["job_id"], "api": api, "model": "stub"})
-    st_h, dl_h = {}, time.time() + 90
-    while time.time() < dl_h:
-        st_h = tool("run_status", {"run_id": run_h["run_id"]})
-        if st_h.get("state") in ("finished", "failed", "stopped"):
-            break
-        time.sleep(0.2)
-    assert st_h.get("state") == "finished", st_h
+    assert _run_until(tool("start_run", {"job_id": jh["job_id"], "api": api,
+                                         "model": "stub"})["run_id"], 90
+                      ).get("state") == "finished"
+
+    # a killed runner must not lock the book out for twenty minutes: the claim is
+    # dead the moment its pid is dead, however fresh the stamp looks
+    jh2 = tool("open_job", {"title": "heartbeat-fresh-dead", "source_text": SRC,
+                            "chunk_chars": 400})
+    (Path(TMP) / "state" / "jobs" / (jh2["job_id"] + ".runner")).write_text(
+        json.dumps({"pid": 999999, "ts": time.time()}), encoding="utf-8")
+    assert _run_until(tool("start_run", {"job_id": jh2["job_id"], "api": api,
+                                         "model": "stub"})["run_id"], 90
+                      ).get("state") == "finished"
+
     jhb = tool("open_job", {"title": "heartbeat-held", "source_text": SRC + "\n\n" + SRC})
     (Path(TMP) / "state" / "jobs" / (jhb["job_id"] + ".runner")).write_text(
-        json.dumps({"pid": 999999, "ts": time.time()}), encoding="utf-8")
-    run_b = tool("start_run", {"job_id": jhb["job_id"], "api": api, "model": "stub"})
-    st_b, dl_b = {}, time.time() + 60
-    while time.time() < dl_b:
-        st_b = tool("run_status", {"run_id": run_b["run_id"]})
-        if st_b.get("state") in ("finished", "failed", "stopped"):
-            break
-        time.sleep(0.2)
+        json.dumps({"pid": os.getpid(), "ts": time.time()}), encoding="utf-8")
+    st_b = _run_until(tool("start_run", {"job_id": jhb["job_id"], "api": api,
+                                         "model": "stub"})["run_id"], 60)
     assert st_b.get("state") == "failed", st_b
     assert "another runner" in json.dumps(st_b, ensure_ascii=False), st_b
-    print("PASS R128 a dead runner's claim is taken over, a live one is respected")
+    print("PASS R128 a dead runner's claim is taken over at once, a live one is respected")
 
     # R129: one paragraph that will not translate must not end the book. The
     # endpoint answers with nothing for whichever chunk holds the marker, the

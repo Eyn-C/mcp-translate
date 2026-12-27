@@ -4513,10 +4513,47 @@ def _runner_path(job_id: str) -> Path:
     return _jobs_dir() / ("%s.runner" % job_id)
 
 
+def _pid_alive(pid) -> bool | None:
+    """Is that process still running? None when the platform cannot say.
+
+    `os.kill(pid, 0)` is the POSIX way to probe and on Windows the exact same
+    call *terminates* the process — a liveness check that kills the thing it is
+    checking, which is how a killed runner used to leave the book locked for
+    twenty minutes. Probe Windows through OpenProcess instead."""
+    try:
+        pid = int(pid or 0)
+    except (TypeError, ValueError):
+        return None
+    if pid <= 0:
+        return None
+    if os.name == "nt":
+        try:
+            import ctypes
+            k32 = ctypes.windll.kernel32
+            handle = k32.OpenProcess(0x1000, False, pid)   # QUERY_LIMITED_INFORMATION
+            if not handle:
+                return False
+            k32.CloseHandle(handle)
+            return True
+        except Exception:
+            return None
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return None
+    return True
+
+
 def _claim_runner(job_id: str, force: bool = False) -> dict:
     """One runner per job, across processes: the CLI and the MCP server can both
     be told to run the same book, and two loops would overwrite each other's
-    chunks. A claim older than six hours is treated as a crashed runner."""
+    chunks. A claim whose holder is still alive is respected; one whose holder
+    is gone is taken over at once, and only the timestamp decides when the
+    platform cannot tell (see _RUNNER_STALE_SECS)."""
     path = _runner_path(job_id)
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -4527,7 +4564,8 @@ def _claim_runner(job_id: str, force: bool = False) -> dict:
         except (OSError, ValueError):
             held = {}
         age = time.time() - float(held.get("ts") or 0)
-        if not force and age < _RUNNER_STALE_SECS:
+        alive = _pid_alive(held.get("pid"))
+        if not force and alive is not False and age < _RUNNER_STALE_SECS:
             return {"ok": False, "error": "another runner holds this job",
                     "holder": held,
                     "hint": "停止它，或传 force=true（确认对方已经不在跑）"}
