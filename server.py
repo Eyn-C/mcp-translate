@@ -3052,7 +3052,7 @@ def _errata_md(job: dict, e: dict | None = None) -> str:
 # agreed to. A is the coarse pass, B is after the piecewise correction (still cut
 # into chunks, so its position markers stay), C is the merged and seam-checked
 # book that goes to the reader.
-_STAGE_NAME = {"A": "粗翻", "B": "勘校", "C": "定稿"}
+_STAGE_NAME = {"A": "draft", "B": "revis", "C": "final"}
 
 
 @mcp.tool()
@@ -3061,7 +3061,7 @@ def export_job(job_id: str, out_path: str = "", fmt: str = "md",
                stage: str = "A") -> dict:
     """Concatenate submitted translations in chunk order and write to disk.
     Chunks still at error level are exported too but reported in `flagged`.
-    stage: A 粗翻 (default), B 勘校 (after the piecewise correction), C 定稿
+    stage: A draft (default), B revis (after the piecewise correction), C final
     (merged, seam-checked) — it names the file, nothing else."""
     job, err = _job(job_id)
     if err:

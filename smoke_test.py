@@ -2760,8 +2760,8 @@ def main():
         names[st] = Path(e11["path"]).name
         assert Path(e11["path"]).exists(), e11
     assert len(set(names.values())) == 3, names
-    assert "_A-粗翻" in names["A"] and "_B-勘校" in names["B"] \
-        and "_C-定稿" in names["C"], names
+    assert "_A-draft" in names["A"] and "_B-revis" in names["B"] \
+        and "_C-final" in names["C"], names
     bad11 = raw("export_job", {"job_id": j11["job_id"], "stage": "D"})
     assert bad11.get("ok") is False and "stage" in (bad11.get("error") or ""), bad11
     print("PASS R135 A/B/C export beside each other, no shared path:", names["C"])
