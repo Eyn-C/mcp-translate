@@ -48,13 +48,19 @@ def parse_params(pairs, base: dict) -> dict:
 
 
 def export_paths(node) -> list[str]:
-    """`export` may be {fmt: path}, a path, or nested — collect the strings."""
+    """`export` may be {fmt: path}, a path, or nested — collect the files written.
+
+    Only things that look like a written file count: the receipt also carries
+    human sentences and the whole markdown header, and walking every string in it
+    printed that header to the log one line at a time, each labelled a path.
+    """
     found: list[str] = []
 
     def walk(item):
         if isinstance(item, str):
-            if item.strip():
-                found.append(item)
+            s = item.strip()
+            if s and "\n" not in s and s.lower().endswith((".md", ".txt")):
+                found.append(s)
         elif isinstance(item, dict):
             for value in item.values():
                 walk(value)

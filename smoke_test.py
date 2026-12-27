@@ -2741,6 +2741,31 @@ def main():
                 if f.get("kind") == "glossary_miss"], d10.get("findings")
     print("PASS R134 a term used only inside a longer pinned phrase is not demanded")
 
+    # R135: three stages, three file names. The coarse proof (A), the corrected
+    # chunks (B) and the merged book (C) must never share a path, or C silently
+    # overwrites the file A was signed off against, and an unknown stage is
+    # refused instead of defaulting to something that looks fine.
+    j11 = tool("open_job", {"title": "stages", "target_lang": "zh-CN",
+                            "chunk_chars": 9000,
+                            "source_text": "The hatchery was warm.\n\n"
+                                           "The Director waved his hand."})
+    p11 = tool("pull_chunk", {"job_id": j11["job_id"]})
+    d11 = tool("deliver", {"job_id": j11["job_id"], "ticket": p11["ticket"],
+                           "text": "孵化中心很暖和。\n\n主任挥了挥手。"})
+    assert d11.get("accepted") is True, d11
+    names = {}
+    for st in ("A", "B", "C"):
+        e11 = tool("export_job", {"job_id": j11["job_id"], "stage": st})
+        assert e11.get("ok") is True, e11
+        names[st] = Path(e11["path"]).name
+        assert Path(e11["path"]).exists(), e11
+    assert len(set(names.values())) == 3, names
+    assert "_A-粗翻" in names["A"] and "_B-勘校" in names["B"] \
+        and "_C-定稿" in names["C"], names
+    bad11 = raw("export_job", {"job_id": j11["job_id"], "stage": "D"})
+    assert bad11.get("ok") is False and "stage" in (bad11.get("error") or ""), bad11
+    print("PASS R135 A/B/C export beside each other, no shared path:", names["C"])
+
     stub2.shutdown()
 
     stub.shutdown()

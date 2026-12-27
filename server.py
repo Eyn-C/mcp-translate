@@ -3047,20 +3047,36 @@ def _errata_md(job: dict, e: dict | None = None) -> str:
     return "\n".join(lines)
 
 
+# Three stages write a book out, and the name says which one it is, because the
+# same file name for all three lets stage C overwrite the proof that stage A was
+# agreed to. A is the coarse pass, B is after the piecewise correction (still cut
+# into chunks, so its position markers stay), C is the merged and seam-checked
+# book that goes to the reader.
+_STAGE_NAME = {"A": "粗翻", "B": "勘校", "C": "定稿"}
+
+
 @mcp.tool()
 @_serialized("job_id")
-def export_job(job_id: str, out_path: str = "", fmt: str = "md") -> dict:
+def export_job(job_id: str, out_path: str = "", fmt: str = "md",
+               stage: str = "A") -> dict:
     """Concatenate submitted translations in chunk order and write to disk.
-    Chunks still at error level are exported too but reported in `flagged`."""
+    Chunks still at error level are exported too but reported in `flagged`.
+    stage: A 粗翻 (default), B 勘校 (after the piecewise correction), C 定稿
+    (merged, seam-checked) — it names the file, nothing else."""
     job, err = _job(job_id)
     if err:
         return err
-    return _export(job, out_path=out_path, fmt=fmt)
+    return _export(job, out_path=out_path, fmt=fmt, stage=stage)
 
 
-def _export(job: dict, out_path: str = "", fmt: str = "md") -> dict:
+def _export(job: dict, out_path: str = "", fmt: str = "md",
+            stage: str = "A") -> dict:
     if fmt not in ("md", "txt"):
         return {"ok": False, "error": f"fmt must be 'md' or 'txt', got {fmt!r}"}
+    stage = str(stage or "A").upper()
+    if stage not in _STAGE_NAME:
+        return {"ok": False,
+                "error": f"stage must be A, B or C, got {stage!r}"}
     total = len(job["chunks"])
     missing = [i for i in range(total) if str(i) not in job["translations"]]
     flagged = [i for i in _submitted(job)
@@ -3091,7 +3107,8 @@ def _export(job: dict, out_path: str = "", fmt: str = "md") -> dict:
         # The sheet opens as a book and closes with its own audit: everything a
         # reader needs is either in the text or after it, never in front of it.
         body = f"# {job['title']}\n\n" + body + _errata_md(job, errata)
-    out = Path(out_path) if out_path else EXPORTS_DIR / f"{job['id']}-export.{fmt}"
+    out = (Path(out_path) if out_path
+           else EXPORTS_DIR / f"{job['id']}_{stage}-{_STAGE_NAME[stage]}.{fmt}")
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(body, encoding="utf-8")
     message = f"成品已导出（{fmt}，{len(parts)}/{total} 块）：\n{out}"
@@ -3151,13 +3168,13 @@ def _prune_superseded(job: dict) -> list[str]:
     return removed
 
 
-def _export_both(job: dict) -> dict:
+def _export_both(job: dict, stage: str = "A") -> dict:
     """A finished book is written twice: markdown with a QC header for review,
     plain text with nothing but the translation for reading or further editing."""
-    md = _export(job, fmt="md")
+    md = _export(job, fmt="md", stage=stage)
     if not md.get("ok"):
         return md
-    txt = _export(job, fmt="txt")
+    txt = _export(job, fmt="txt", stage=stage)
     if txt.get("ok"):
         md["txt_path"] = txt["path"]
         md["paths"] = [md["path"], txt["path"]]
