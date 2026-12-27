@@ -4571,6 +4571,293 @@ def _abandon_chunk(job_id: str, seq: int, reason: str) -> None:
     _write(job)
 
 
+# ---------------------------------------------------------------- errata
+
+# Every kind the checker can raise, in the words a reader needs. The errata sheet
+# is what the proofreading stage works from, so a kind without a label here would
+# reach a reader as a bare identifier.
+_ERRATA_LABEL = {
+    "stray_latin": "残留英文原词",
+    "para_mismatch": "段落数与原文不符",
+    "para_separator": "段落分隔符不规范",
+    "extra_blank_line": "多出空段",
+    "glossary_miss": "术语未用定稿译法",
+    "length_ratio": "字数比越界",
+    "suspect_untranslated": "疑似未翻译",
+    "not_in_source": "译文含原文没有的内容",
+    "same_as_source": "段落照抄原文",
+    "shared_rendering": "同一人有两种叫法",
+    "wrong_span": "疑似装错了块",
+}
+
+_SCAN_PROMPT = """下面是一段英文原文和它的中文译文。你的任务只有一个：找出译文里需要修改的地方。
+不要改写任何句子，不要给出改后的文本。
+
+逐条列出你确信有问题的句子，每条包含四个字段：
+para   ：问题所在的译文段落序号，从 1 开始数
+quote  ：该段开头的 8 到 16 个汉字，必须原样抄自译文
+kind   ：omission（漏译）| addition（加译）| mistranslation（译错）| term（专名或术语不一致）| logic（指代或逻辑断裂）
+why    ：一句话说清为什么这是问题，依据要落在原文上
+
+只输出 JSON 数组。没有问题就输出 []。不要输出解释、标题或代码块。
+
+【原文】
+%s
+
+【译文】
+%s
+"""
+
+
+def _anchor(text: str, n: int = 16) -> str:
+    """段首若干字，用来在译文里把这句找回来。定位靠引文，不靠段号——模型
+    数段落经常数错，引文抄错则一眼看得出。"""
+    return re.sub(r"\s+", "", str(text or ""))[:n]
+
+
+def _json_arrays(raw: str) -> list[list]:
+    """Every JSON array that actually parses, in the order it ends. A model that
+    thinks out loud writes the array, doubts itself, then writes it again; a
+    model that runs out of tokens leaves the array half-closed. Both cases make
+    "take the outermost brackets" either wrong or empty, and an empty answer
+    must never be mistaken for "this chunk is clean"."""
+    t = str(raw or "").strip()
+    if t.startswith("```"):
+        t = re.sub(r"^```[a-zA-Z]*\n?", "", t)
+        t = re.sub(r"\n?```$", "", t).strip()
+    closes = [m.start() for m in re.finditer(r"\]", t)]
+    opens = [m.start() for m in re.finditer(r"\[", t)]
+    out: list[list] = []
+    for end in closes:
+        for start in reversed([o for o in opens if o < end]):
+            try:
+                data = json.loads(t[start:end + 1])
+            except ValueError:
+                continue
+            if isinstance(data, list):
+                out.append(data)
+                break
+    return out
+
+
+def _json_list(raw: str) -> list:
+    """The last array the model managed to close — for a self-checking model
+    that is the answer it settled on; for a half-written one it is the most
+    complete fragment there is."""
+    arrays = _json_arrays(raw)
+    return arrays[-1] if arrays else []
+
+
+def _locate_para(tr_paras: list[str], quote: str, hinted) -> int | None:
+    """Find the paragraph a quote belongs to: unique substring first, the model's
+    own index second (counting from 1), nothing if neither holds."""
+    q = re.sub(r"\s+", "", str(quote or ""))
+    if q:
+        hits = [i for i, p in enumerate(tr_paras) if q in re.sub(r"\s+", "", p)]
+        if len(hits) == 1:
+            return hits[0]
+    try:
+        idx = int(hinted)
+    except (TypeError, ValueError):
+        return None
+    return idx - 1 if 0 < idx <= len(tr_paras) else None
+
+
+def _errata_program(job: dict, seq: int) -> list[dict]:
+    """The checker's own findings, re-run against the text as it stands now, one
+    entry per paragraph where the finding names a paragraph and one block-level
+    entry where it does not."""
+    rec = job["translations"].get(str(seq))
+    if not rec:
+        return []
+    src_paras = _paragraphs(job["chunks"][seq]["source"])
+    tr_paras = _paragraphs(rec.get("text") or "")
+    findings = _qc(src_paras, rec.get("text") or "", job.get("glossary") or {},
+                   job.get("target_lang") or "zh-CN", _soft_terms(job),
+                   _permitted(job), job.get("glossary_senses"))
+    items: list[dict] = []
+    for f in findings:
+        kind = str(f.get("kind") or "")
+        label = _ERRATA_LABEL.get(kind, kind)
+        detail = str(f.get("detail") or "")
+        where = [w for w in (f.get("where") or []) if isinstance(w, int)]
+        for n, para in enumerate(where or [None]):
+            items.append({
+                "id": "%d-P%d" % (seq, len(items) + 1),
+                "chunk": seq, "para": para,
+                "anchor": _anchor(tr_paras[para]) if para is not None
+                          and para < len(tr_paras) else "",
+                "kind": kind,
+                "symptom": ("%s：%s" % (label, detail)).strip("：")[:240],
+                "evidence": _anchor(src_paras[para], 80) if para is not None
+                            and para < len(src_paras) else "",
+                "from": "program", "state": "open",
+            })
+    return items
+
+
+def _errata_scan_once(api: str, model: str, src: str, tr: str,
+                      opts: dict | None = None) -> list[dict] | None:
+    """One look at a stored chunk by the model, returning tickets instead of a
+    rewrite. `None` means the answer did not come back as JSON — which is a
+    failed look, not a clean chunk. Same model is allowed: the prompt forbids
+    touching the text."""
+    if not api or not model:
+        return None
+    raw = _driver_call(api, model, _SCAN_PROMPT % (src, tr),
+                       dict({"temperature": 0.2, "max_tokens": 3000},
+                            **(opts or {})))
+    arrays = _json_arrays(raw)
+    if not arrays:
+        return None
+    tr_paras = _paragraphs(tr)
+    out: list[dict] = []
+    for item in arrays[-1]:
+        if not isinstance(item, dict):
+            continue
+        quote = str(item.get("quote") or "")
+        para = _locate_para(tr_paras, quote, item.get("para"))
+        out.append({
+            "id": "",                       # filled in by the caller
+            "chunk": None, "para": para,
+            "anchor": _anchor(tr_paras[para]) if para is not None
+                      and para < len(tr_paras) else _anchor(quote),
+            "kind": str(item.get("kind") or "scan"),
+            "symptom": str(item.get("why") or "").strip()[:240],
+            "evidence": _anchor(quote, 40),
+            "from": "scan", "state": "open",
+        })
+    return out
+
+
+def _errata_scan(api: str, model: str, src: str, tr: str,
+                 opts: dict | None = None, depth: int = 0) -> tuple[list[dict], str]:
+    """A look at a whole chunk, and if the answer comes back unusable, another
+    look at each half of it. A chunk long enough to run the model out of tokens
+    is the normal case here (30 paragraphs of both texts in one prompt), and the
+    halves are what make recall survive it. Returns the tickets plus `ok`,
+    `partial` or `failed`, so a silent zero can never pass for clean."""
+    if not api or not model:
+        return [], "skipped"
+    try:
+        got = _errata_scan_once(api, model, src, tr, opts)
+    except Exception:
+        got = None
+    if got is not None:
+        return got, "ok"
+    sp, tp = _paragraphs(src), _paragraphs(tr)
+    if depth >= 1 or len(sp) != len(tp) or len(tp) < 6:
+        return [], "failed"
+    mid = len(tp) // 2
+    head, st_a = _errata_scan(api, model, "\n\n".join(sp[:mid]), "\n\n".join(tp[:mid]),
+                              opts, depth + 1)
+    tail, st_b = _errata_scan(api, model, "\n\n".join(sp[mid:]), "\n\n".join(tp[mid:]),
+                              opts, depth + 1)
+    for it in tail:
+        if it["para"] is not None:
+            it["para"] += mid
+    if st_a == "ok" and st_b == "ok":
+        return head + tail, "ok"
+    if st_a == "failed" or st_b == "failed":
+        return head + tail, "partial" if head or tail else "failed"
+    return head + tail, "partial"
+
+
+def build_errata(job_id: str, *, api: str = "", model: str = "",
+                 scan: bool = False, only: list | None = None,
+                 sampling: dict | None = None) -> dict:
+    """Write the per-chunk errata sheet into the job without touching a single
+    translated character. `scan` adds the model's own reading on top of the
+    checker's; `only` limits the pass to a few chunk numbers."""
+    job, err = _resolve_job(job_id)
+    if err:
+        return err
+    total = len(job["chunks"])
+    seqs = [s for s in _submitted(job) if not only or s in only]
+    book = job.setdefault("errata", {})
+    counts = {"program": 0, "scan": 0, "chunks": 0, "with_items": 0, "failed": 0}
+    for seq in seqs:
+        rec = job["translations"].get(str(seq)) or {}
+        items = _errata_program(job, seq)
+        status = "skipped"
+        if scan:
+            more, status = _errata_scan(api, model, job["chunks"][seq]["source"],
+                                        rec.get("text") or "", sampling)
+            items += more
+        for n, it in enumerate(items, 1):
+            it["id"] = "%d-%d" % (seq, n)
+            it["chunk"] = seq
+        book[str(seq)] = items
+        job.setdefault("errata_status", {})[str(seq)] = status
+        counts["chunks"] += 1
+        counts["program"] += sum(1 for i in items if i["from"] == "program")
+        counts["scan"] += sum(1 for i in items if i["from"] == "scan")
+        if items:
+            counts["with_items"] += 1
+        if status in ("failed", "partial"):
+            counts["failed"] += 1
+    _write(job)
+    return {"ok": True, "job_id": job["id"], "title": job["title"],
+            "chunks": total, "scanned": counts["chunks"],
+            "chunks_with_items": counts["with_items"],
+            "program_items": counts["program"], "scan_items": counts["scan"],
+            "open": counts["program"] + counts["scan"],
+            "unscanned": counts["failed"],
+            "hint": ("%d 块没扫干净（扫描答不出 JSON），这些块的「0 条」不代表干净"
+                     % counts["failed"]) if counts["failed"] else ""}
+
+
+def errata_report(job_id: str, only: list | None = None, limit: int = 0) -> dict:
+    """A reader's view of the sheet: for each chunk, the tickets in order, each
+    with the source line it is about and the translated paragraph it points at."""
+    job, err = _resolve_job(job_id)
+    if err:
+        return err
+    rows: list[dict] = []
+    for seq in sorted((int(k) for k in (job.get("errata") or {}) if str(k).isdigit())):
+        if only and seq not in only:
+            continue
+        rec = job["translations"].get(str(seq)) or {}
+        tr_paras = _paragraphs(rec.get("text") or "")
+        src_paras = _paragraphs(job["chunks"][seq]["source"])
+        for it in job["errata"][str(seq)]:
+            para = it.get("para")
+            rows.append({
+                "chunk": seq, "id": it.get("id"), "para": para,
+                "kind": it.get("kind"), "from": it.get("from"),
+                "symptom": it.get("symptom"),
+                "source": src_paras[para][:90] if para is not None
+                          and para < len(src_paras) else it.get("evidence", ""),
+                "translated": tr_paras[para][:90] if para is not None
+                              and para < len(tr_paras) else it.get("anchor", ""),
+            })
+            if limit and len(rows) >= limit:
+                return {"ok": True, "title": job["title"], "rows": rows,
+                        "shown": len(rows)}
+    return {"ok": True, "title": job["title"], "rows": rows, "shown": len(rows)}
+
+
+@mcp.tool()
+@_serialized("job_id")
+def errata_sheet(job_id: str = "", scan: bool = False, api: str = "",
+                 model: str = "", only: list | None = None,
+                 sampling: dict | None = None, show: int = 0) -> dict:
+    """Build (or rebuild) the per-chunk errata sheet for what is already stored.
+
+    Nothing is translated and no stored character is changed: the checker's own
+    findings are re-run against each chunk and turned into tickets, and with
+    `scan` the model adds its own reading on top — tickets only, never a rewrite.
+    `only=[3,4]` limits the pass; `show=20` returns the first rows for a reader."""
+    out = build_errata(job_id, api=api, model=model, scan=scan,
+                       only=[int(x) for x in (only or [])] or None,
+                       sampling=sampling)
+    if out.get("ok") and show:
+        rep = errata_report(job_id, only=[int(x) for x in (only or [])] or None,
+                            limit=show)
+        out["rows"] = rep.get("rows") or []
+    return out
+
+
 def run_job(job_id: str = "", *, api: str = "", model: str = "",
             target_lang: str = "zh-CN", style_guide: str = "",
             system_prompt: str = "", max_tries: int = DRIVER_TRIES, limit: int = 0,

@@ -2565,6 +2565,121 @@ def main():
     stub5.shutdown()
     print("PASS R130 a fence-wrapping model does not leak its wrapper into the text")
 
+    # R131: the errata sheet is a separate artifact built from what is already
+    # stored. The checker's findings become tickets with a quote anchor, a model
+    # may add tickets of its own, and no stored character may change.
+    class ScanHandler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            n = int(self.headers.get("Content-Length") or 0)
+            self.rfile.read(n)
+            body = json.dumps({"choices": [{"message": {"content": json.dumps(
+                [{"para": 1, "quote": "海风", "kind": "omission",
+                  "why": "原文第二句没有译出来"}], ensure_ascii=False)}}]},
+                ensure_ascii=False).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *a):
+            pass
+
+    stub6 = http.server.ThreadingHTTPServer(("127.0.0.1", 0), ScanHandler)
+    threading.Thread(target=stub6.serve_forever, daemon=True).start()
+
+    j131 = tool("open_job", {"title": "errata", "target_lang": "zh-CN",
+                             "source_text": "The wind came off the sea.\n\n"
+                                            "He spoke delicately.",
+                             "chunk_chars": 4000})
+    p131 = tool("pull_chunk", {"job_id": j131["job_id"]})
+    d131 = {}
+    for _ in range(3):                       # refused twice, then stored as forced
+        d131 = tool("deliver", {"job_id": j131["job_id"], "ticket": p131["ticket"],
+                                "text": "海风从海上吹来。\n\n他说得 delicately。"})
+        if d131.get("accepted"):
+            break
+    assert d131.get("accepted") is True, d131
+    before131 = json.loads((Path(TMP) / "state" / "jobs" / (j131["job_id"] + ".json")
+                            ).read_text(encoding="utf-8"))["translations"]["0"]["text"]
+    e131 = tool("errata_sheet", {"job_id": j131["job_id"],
+                                 "api": "http://127.0.0.1:%d/v1" % stub6.server_address[1],
+                                 "model": "stub", "scan": True, "show": 20})
+    assert e131.get("ok") and e131["program_items"] >= 1, e131
+    assert e131["scan_items"] == 1, e131
+    rows131 = e131["rows"]
+    assert any(r["from"] == "program" and r["kind"] == "stray_latin" for r in rows131), rows131
+    scanned131 = [r for r in rows131 if r["from"] == "scan"][0]
+    assert scanned131["para"] == 0 and "海风" in scanned131["translated"], scanned131
+    after131 = json.loads((Path(TMP) / "state" / "jobs" / (j131["job_id"] + ".json")
+                           ).read_text(encoding="utf-8"))["translations"]["0"]["text"]
+    assert after131 == before131, "errata must not touch the stored text"
+    stub6.shutdown()
+    print("PASS R131 errata tickets carry an anchor and leave the text alone")
+
+    # R132: a scanner that answers with prose instead of JSON is a failed look,
+    # not a clean chunk. The sheet records it, and a chunk too long for one look
+    # gets split into halves whose paragraph numbers are stitched back together.
+    class FlakyHandler(http.server.BaseHTTPRequestHandler):
+        queue = []
+
+        def do_POST(self):
+            n = int(self.headers.get("Content-Length") or 0)
+            self.rfile.read(n)
+            content = FlakyHandler.queue.pop(0)
+            body = json.dumps({"choices": [{"message": {"content": content}}]},
+                              ensure_ascii=False).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *a):
+            pass
+
+    stub7 = http.server.ThreadingHTTPServer(("127.0.0.1", 0), FlakyHandler)
+    threading.Thread(target=stub7.serve_forever, daemon=True).start()
+    api7 = "http://127.0.0.1:%d/v1" % stub7.server_address[1]
+
+    src7 = "\n\n".join("Paragraph number %d talks about the hatchery and its long "
+                       "rows of microscopes, the yellow barrels and the pale "
+                       "rubber gloves of the workers inside." % (i + 1)
+                       for i in range(8))
+    tr7 = "\n\n".join("第%d段讲的是孵化场里那一排排长长的显微镜，还有黄色的镜筒，"
+                      "以及工人们手上那副惨白的胶皮手套。" % (i + 1) for i in range(8))
+    j7 = tool("open_job", {"title": "flaky", "target_lang": "zh-CN",
+                           "source_text": src7, "chunk_chars": 9000})
+    p7 = tool("pull_chunk", {"job_id": j7["job_id"]})
+    d7 = tool("deliver", {"job_id": j7["job_id"], "ticket": p7["ticket"], "text": tr7})
+    assert d7.get("accepted") is True, d7
+    FlakyHandler.queue = ["模型想了想，觉得问题不大。没有数组。",
+                          json.dumps([{"para": 2, "quote": "第2段", "kind": "term",
+                                       "why": "前半段的术语不一致"}], ensure_ascii=False),
+                          json.dumps([{"para": 2, "quote": "第6段", "kind": "omission",
+                                       "why": "后半段漏了一句"}], ensure_ascii=False)]
+    e7 = tool("errata_sheet", {"job_id": j7["job_id"], "api": api7, "model": "stub",
+                               "scan": True, "only": [0], "show": 10})
+    assert e7.get("ok") and e7["unscanned"] == 0, e7
+    rows7 = sorted((r["para"], r["kind"]) for r in e7["rows"] if r["from"] == "scan")
+    assert rows7 == [(1, "term"), (5, "omission")], rows7
+    left7 = len(FlakyHandler.queue)
+    assert left7 == 0, "both halves must have been asked: %d left" % left7
+
+    # the same failure on a chunk too short to split: recorded as unscanned
+    FlakyHandler.queue = ["这次也没有数组。"]
+    j8 = tool("open_job", {"title": "flaky2", "target_lang": "zh-CN",
+                           "source_text": "One egg.\n\nTwo eggs.\n\nThree eggs.",
+                           "chunk_chars": 9000})
+    p8 = tool("pull_chunk", {"job_id": j8["job_id"]})
+    tool("deliver", {"job_id": j8["job_id"], "ticket": p8["ticket"],
+                     "text": "一个卵。\n\n两个卵。\n\n三个卵。"})
+    e8 = tool("errata_sheet", {"job_id": j8["job_id"], "api": api7, "model": "stub",
+                               "scan": True, "only": [0]})
+    assert e8["unscanned"] == 1 and "不代表干净" in e8["hint"], e8
+    stub7.shutdown()
+    print("PASS R132 a scan that answers in prose counts as unscanned, not clean")
+
     stub2.shutdown()
 
     stub.shutdown()
