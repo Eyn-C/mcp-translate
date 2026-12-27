@@ -2461,58 +2461,49 @@ def submit_translation(job_id: str, chunk_index: int = -1, text: str = "",
                 "hint": "this chunk is already accepted; patch_chunk replaces one "
                         "paragraph — submit_translation never overwrites a slot"}
     paras_src = _paragraphs(job["chunks"][chunk_index]["source"])
-    filed, note_extra = _read_notes(job, chunk_index, notes, text)
-    text, findings, repaired = _qc_with_repair(
-        job, chunk_index, paras_src, text, _soft_terms(job), note_extra)
-    level = "error" if any(f["level"] == "error" for f in findings) else (
-        "warn" if findings else "ok")
-    forced = False
-    if level == "error" and not _far_too_short(job["chunks"][chunk_index], text) and (
-            _spent(job, chunk_index) or
-            (_stuck(job, chunk_index, text) and _name_only(findings))):
-        forced = True
-        findings = _force(findings)
-        level = "warn"
-    if level == "error":
-        attempts = _reject(job, chunk_index, text, findings, None)
-        _write(job)
+    res = _ingest(job, chunk_index, text, frame=frame, notes=notes,
+                  verified=bool(chunk_sha.strip()))
+    if res.get("already_accepted"):
         nxt = _cursor(job)
-        out = {"ok": True, "ack": False, "status": level, "findings": findings,
-               "fix": _fix_hint(findings, len(paras_src), paras_src),
-               "attempts": attempts, "verified": bool(chunk_sha.strip()),
+        return {"ok": True, "ack": True, "accepted": False, "already_accepted": True,
+                "status": res.get("status"), "chunk_index": chunk_index,
+                "next_index": nxt, "finished": nxt is None}
+    if res.get("ok") is False:
+        return {"ok": False, "error": res.get("error"), "hint": res.get("hint")}
+    _write(job)
+    nxt = _cursor(job)
+    if not res["accepted"]:
+        out = {"ok": True, "ack": False, "status": res["status"],
+               "findings": res["findings"],
+               "fix": _fix_hint(res["findings"], len(paras_src), paras_src),
+               "attempts": res["attempts"], "verified": bool(chunk_sha.strip()),
                "chunk_index": chunk_index, "chunk_sha": expected_sha,
                "next_index": nxt, "finished": nxt is None,
                "note": "refused text was not stored; the slot is still empty, so send "
                        "the whole chunk again on the same frame (patch_chunk has "
                        "nothing to patch)"}
-        if attempts >= MAX_ATTEMPTS:
+        if res.get("deferred"):
             out["deferred"] = True
-            out["note"] = (f"chunk {chunk_index} deferred after {attempts} tries; "
+            out["note"] = (f"chunk {chunk_index} deferred after {res['attempts']} tries; "
                            f"the queue moved on and the slot stays empty")
         out.update(_pending_payload(job, nxt))
         return out
-    attempts = _accept(job, chunk_index, text, level, findings,
-                       frame or _frame(job, chunk_index),
-                       repaired=repaired, verified=bool(chunk_sha.strip()))
-    if forced:
-        job["translations"][str(chunk_index)]["forced"] = True
-    _file_notes(job, filed)
-    picked = _learn_names(job, chunk_index, text)
-    _write(job)
-    nxt = _cursor(job)
-    out = {"ok": True, "ack": True, "status": level, "findings": findings,
-           "attempts": attempts, "verified": bool(chunk_sha.strip()),
+    out = {"ok": True, "ack": True, "status": res["status"],
+           "findings": res["findings"], "attempts": res["attempts"],
+           "verified": bool(chunk_sha.strip()),
            "chunk_index": chunk_index, "chunk_sha": expected_sha,
            "next_index": nxt, "finished": nxt is None}
-    if forced:
+    if res.get("forced"):
         out["forced"] = True
-    if filed:
-        out["declared"] = filed
-    if repaired:
-        out["repaired"] = repaired
-    if picked["learned"] or picked["confirmed"]:
-        out["glossary_learned"] = picked["learned"]
-        out["glossary_confirmed"] = picked["confirmed"]
+        out["message"] = res.get("message", "")
+    if res.get("filed"):
+        out["declared"] = res["filed"]
+    if res.get("repaired"):
+        out["repaired"] = res["repaired"]
+    if res.get("learned") or res.get("confirmed"):
+        out["glossary_learned"] = res["learned"]
+        if res.get("confirmed"):
+            out["glossary_confirmed"] = res["confirmed"]
     out.update(_pending_payload(job, nxt))
     return out
 
@@ -2545,26 +2536,23 @@ def submit_frames(job_id: str, frames: list) -> dict:
         if not text or not str(text).strip():
             rejected.append({"seq": seq, "error": "text is empty"})
             continue
-        prev = job["translations"].get(str(seq)) or {}
-        if prev.get("status") in ("ok", "warn") or prev.get("accepted"):
+        res = _ingest(job, seq, str(text), frame=header)
+        if res.get("already_accepted"):
             rejected.append({"seq": seq, "error": "already_accepted",
-                             "status": prev.get("status")})
+                             "status": res.get("status")})
             continue
-        text, findings, repaired = _qc_with_repair(
-            job, seq, _paragraphs(job["chunks"][seq]["source"]), str(text),
-            _soft_terms(job))
-        level = "error" if any(f["level"] == "error" for f in findings) else (
-            "warn" if findings else "ok")
-        if level == "error":
-            _reject(job, seq, str(text), findings, None)
-            rejected.append({"seq": seq, "error": "qc", "status": level,
-                             "kinds": [f.get("kind") for f in findings
-                                       if f.get("level") in ("error", "warn")]})
+        if res.get("ok") is False:
+            rejected.append({"seq": seq, "error": res.get("error")})
             continue
-        _accept(job, seq, str(text), level, findings, header, repaired=repaired)
-        _learn_names(job, seq, str(text))
-        accepted.append({"seq": seq, "status": level,
-                         **({"repaired": repaired} if repaired else {})})
+        if not res["accepted"]:
+            rejected.append({"seq": seq, "error": "qc", "status": res["status"],
+                             "kinds": [f.get("kind") for f in res["findings"]
+                                       if f.get("level") in ("error", "warn")],
+                             **({"deferred": True} if res.get("deferred") else {})})
+            continue
+        accepted.append({"seq": seq, "status": res["status"],
+                         **({"forced": True} if res.get("forced") else {}),
+                         **({"repaired": res["repaired"]} if res.get("repaired") else {})})
     if accepted or rejected:
         _write(job)
     cursor = _cursor(job)
@@ -3577,6 +3565,66 @@ def use_job(key: str = "") -> dict:
     return out
 
 
+def _ingest(job: dict, seq: int, text: str, *, frame: dict | None = None,
+            notes: list | None = None, secs: float | None = None,
+            verified: bool = False) -> dict:
+    """The one place where a chunk becomes stored or refused.
+
+    Every entry point — deliver, submit_translation, submit_frames — hands its
+    text here, so the accept / refuse / force / defer rules exist once. Writing
+    the job stays with the caller, which also owns its own reply shape."""
+    chunk = job["chunks"][seq]
+    prev = job["translations"].get(str(seq)) or {}
+    if prev.get("status") in ("ok", "warn") or prev.get("accepted"):
+        # A stored slot is final. Overwriting it is exactly how a real book's
+        # chunk 3 ended up holding a translation of chunk 4.
+        return {"accepted": False, "already_accepted": True, "seq": seq,
+                "status": prev.get("status")}
+    norm = _normalize_translation(text, chunk["para_count"])
+    if not norm:
+        return {"ok": False, "error": "text is empty", "seq": seq,
+                "hint": "send the translation itself, not a description of it"}
+    src_paras = _paragraphs(chunk["source"])
+    filed, note_extra = _read_notes(job, seq, notes, norm)
+    norm, findings, repaired = _qc_with_repair(job, seq, src_paras, norm,
+                                               _soft_terms(job), note_extra)
+    span = _wrong_span(job, seq, norm)
+    if span:
+        findings = list(findings) + [span]
+    level = "error" if any(f["level"] == "error" for f in findings) else (
+        "warn" if findings else "ok")
+    forced = False
+    stuck = _stuck(job, seq, norm)
+    if level == "error" and not _far_too_short(chunk, norm) and (
+            _spent(job, seq) or (stuck and _name_only(findings))):
+        forced = True
+        findings = _force(findings)
+        level = "warn"
+    if level == "error":
+        attempts = _reject(job, seq, norm, findings, secs)
+        out = {"accepted": False, "status": level, "seq": seq, "findings": findings,
+               "attempts": attempts, "text": norm}
+        if attempts >= MAX_ATTEMPTS:
+            out["deferred"] = True
+        return out
+    attempts = _accept(job, seq, norm, level, findings, frame or _frame(job, seq),
+                       repaired=repaired, verified=verified, secs=secs)
+    if forced:
+        job["translations"][str(seq)]["forced"] = True
+    _file_notes(job, filed)              # the chunk landed, so the decision holds
+    picked = _learn_names(job, seq, norm)
+    out = {"accepted": True, "status": level, "seq": seq, "findings": findings,
+           "attempts": attempts, "text": norm, "forced": forced,
+           "repaired": repaired, "filed": filed, "stuck": stuck,
+           "learned": picked["learned"], "confirmed": picked["confirmed"]}
+    if forced:
+        out["message"] = (
+            ("同一份文本又交了一次，内容没变——再拒下去只会再等一轮，已按规则收下："
+             if stuck else "第三次仍没过，按规则收下了：")
+            + "偏差留在 findings 里，导出头会统计。只改这一段用 patch_chunk，不必整块重来。")
+    return out
+
+
 @mcp.tool()
 @_serialized("job_id")
 def deliver(job_id: str = "", ticket: str = "", text: str = "",
@@ -3604,90 +3652,62 @@ def deliver(job_id: str = "", ticket: str = "", text: str = "",
     total = len(job["chunks"])
     chunk = job["chunks"][seq]
     prev = job["translations"].get(str(seq)) or {}
-    if prev.get("status") in ("ok", "warn") or prev.get("accepted"):
-        # An accepted slot is final for deliver. Overwriting it is exactly how a
-        # real book's chunk 3 ended up holding a translation of chunk 4: one good
-        # delivery, then a retry on the same ticket replaced it with the wrong
-        # span, and the retry that followed made it worse again.
+    pull = (job.get("pulls") or {}).get(str(seq)) or {}
+    secs = round(time.time() - pull["ts"], 1) if pull.get("ts") else None
+    job["since_pause"] = int(job.get("since_pause", 0)) + 1
+    res = _ingest(job, seq, text, notes=notes, secs=secs, verified=True)
+
+    if res.get("already_accepted"):
         out = {"ok": True, "accepted": False, "already_accepted": True,
-               "status": prev.get("status"), "seq": seq,
+               "status": res.get("status"), "seq": seq,
                "progress": f"{len(_submitted(job))}/{total}",
                "message": (f"chunk {seq} 已于 {prev.get('at', '')} 接收，deliver 不再改写它；"
                            "只改某一段请用 patch_chunk(job_id, seq, para_index, text)。"
                            "下面是该翻的下一块。")}
         out.update(_next_prompt(job))
         return out
-    norm = _normalize_translation(text, chunk["para_count"])
-    if not norm:
-        return {"ok": False, "error": "text is empty", "ticket": ticket,
-                "hint": "send the translation itself, not a description of it"}
-    src_paras = _paragraphs(chunk["source"])
-    filed, note_extra = _read_notes(job, seq, notes, norm)
-    norm, findings, repaired = _qc_with_repair(job, seq, src_paras, norm,
-                                               _soft_terms(job), note_extra)
-    span = _wrong_span(job, seq, norm)
-    if span:
-        findings = list(findings) + [span]
-    level = "error" if any(f["level"] == "error" for f in findings) else (
-        "warn" if findings else "ok")
-    forced = False
-    stuck = _stuck(job, seq, norm)
-    if level == "error" and not _far_too_short(chunk, norm) and (
-            _spent(job, seq) or (stuck and _name_only(findings))):
-        forced = True
-        findings = _force(findings)
-        level = "warn"
-    pull = (job.get("pulls") or {}).get(str(seq)) or {}
-    secs = round(time.time() - pull["ts"], 1) if pull.get("ts") else None
-    job["since_pause"] = int(job.get("since_pause", 0)) + 1
+    if res.get("ok") is False:
+        return {"ok": False, "error": res.get("error"), "ticket": ticket,
+                "hint": res.get("hint")}
+    _write(job)
 
-    if level == "error":
-        attempts = _reject(job, seq, norm, findings, secs)
-        _write(job)
-        hints = _fix_hint(findings, chunk["para_count"], src_paras)
-        out = {"ok": True, "accepted": False, "status": level,
-               "findings": findings, "attempts": attempts, "ticket": ticket,
+    if not res["accepted"]:
+        src_paras = _paragraphs(chunk["source"])
+        hints = _fix_hint(res["findings"], chunk["para_count"], src_paras)
+        out = {"ok": True, "accepted": False, "status": res["status"],
+               "findings": res["findings"], "attempts": res["attempts"],
+               "ticket": ticket,
                "progress": f"{len(_submitted(job))}/{total}",
                "fix": hints,
                "note": "这段没被存下，槽位仍是空的，patch_chunk 无从下手；"
                        "按 fix 改好后用同一张票把整块再 deliver 一次",
                "next": "改完用同一张票再 deliver 同一块；已接收的块不会被这次尝试改写"}
-        if attempts >= MAX_ATTEMPTS:
+        if res.get("deferred"):
             nxt = _cursor(job)
             out["deferred"] = True
-            out["note"] = (f"chunk {seq} deferred after {attempts} tries; the queue "
+            out["note"] = (f"chunk {seq} deferred after {res['attempts']} tries; the queue "
                            f"moved on and the slot stays empty")
             out["ticket"], out["source"], out["para_count"] = (
                 (_ticket(job, nxt), job["chunks"][nxt]["source"],
                  job["chunks"][nxt]["para_count"]) if nxt is not None else (None, "", 0))
         return out
 
-    attempts = _accept(job, seq, norm, level, findings, _frame(job, seq),
-                       repaired=repaired, verified=True, secs=secs)
-    if forced:
-        job["translations"][str(seq)]["forced"] = True
-    _file_notes(job, filed)              # the chunk landed, so the decision holds
-    picked = _learn_names(job, seq, norm)
-    _write(job)
     nxt = _cursor(job)
-    out = {"ok": True, "accepted": True, "status": level,
+    out = {"ok": True, "accepted": True, "status": res["status"],
            "progress": f"{len(_submitted(job))}/{total}"}
-    if forced:
+    if res.get("forced"):
         out["forced"] = True
-        out["message"] = (
-            ("同一份文本又交了一次，内容没变——再拒下去只会再等一轮，已按规则收下："
-             if stuck else "第三次仍没过，按规则收下了：")
-            + "偏差留在 findings 里，导出头会统计。只改这一段用 patch_chunk，不必整块重来。")
-    if findings:
-        out["findings"] = findings
-    if repaired:
-        out["repaired"] = repaired      # what the server fixed instead of asking
-    if filed:
-        out["declared"] = filed         # recorded, and now counts as a rendering
-    if picked["learned"] or picked["confirmed"]:
-        out["glossary_learned"] = picked["learned"]      # recorded, now enforced
-        if picked["confirmed"]:
-            out["glossary_confirmed"] = picked["confirmed"]
+        out["message"] = res.get("message", "")
+    if res.get("findings"):
+        out["findings"] = res["findings"]
+    if res.get("repaired"):
+        out["repaired"] = res["repaired"]      # what the server fixed instead of asking
+    if res.get("filed"):
+        out["declared"] = res["filed"]         # recorded, now counts as a rendering
+    if res.get("learned") or res.get("confirmed"):
+        out["glossary_learned"] = res["learned"]      # recorded, now enforced
+        if res.get("confirmed"):
+            out["glossary_confirmed"] = res["confirmed"]
     if nxt is None:
         out["finished"] = True
         if job.get("auto_export", True):

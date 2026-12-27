@@ -196,13 +196,20 @@ def main():
     assert s6["status"] == "ok", s6
     print("PASS R6 glossary word boundary:", s6["status"])
 
-    # R7
+    # R7: a single newline between paragraphs used to be a warning. Every entry
+    # point now normalizes separators first, so the server repairs it instead of
+    # asking the model to re-send the same chunk.
     j7 = tool("open_job", {"title": "sep", "source_text": "Line A.\n\nLine B.",
                            "target_lang": "zh-CN"})
     s7 = tool("submit_translation", {"job_id": j7["job_id"], "chunk_index": 0,
                                      "text": "甲。\n乙。"})
-    assert s7["status"] == "warn" and {f["kind"] for f in s7["findings"]} == {"para_separator"}, s7
-    print("PASS R7 single-newline paragraphs -> warn")
+    assert s7["status"] == "ok", s7
+    out7 = Path(TMP) / "sep.md"
+    tool("export_job", {"job_id": j7["job_id"], "out_path": str(out7), "fmt": "md"})
+    head7 = out7.read_text(encoding="utf-8").split("\n---", 1)[0]
+    paras7 = [p for p in head7.split("\n\n") if p.strip() and not p.startswith("#")]
+    assert len(paras7) == 2 and "甲。" in paras7[0] and "乙。" in paras7[1], head7
+    print("PASS R7 single-newline paragraphs are repaired, not re-asked")
 
     # R8
     r8 = raw("export_job", {"job_id": jid, "out_path": str(Path(TMP) / "x.txt"), "fmt": "pdf"})
