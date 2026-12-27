@@ -493,6 +493,22 @@ _NAME_PHRASE = re.compile(
     r"(?:[Tt]he |[Aa] |[Aa]n )?[A-Z][a-z]+(?: (?:of|de|van|von|del) )?[A-Z][a-z]+"
 )
 
+# Roles and apparatus drift exactly like names do — the same incubator is 孵化箱
+# on one page and 孵育箱 on the next — and proper-noun mining never sees them
+# because they are never capitalised mid-sentence. Mine what a determiner
+# introduces and the book keeps repeating; the audit throws away the rest.
+_TERM_AFTER_DET = re.compile(
+    r"\b(?:[Tt]he|[Hh]is|[Hh]er|[Tt]heir|[Ii]ts|[Tt]his|[Tt]hat|[Tt]hese|[Tt]hose)"
+    r"\s+([a-z][a-z\-]{5,})\b")
+_COMMON_NOUN_STOP = frozenset("""
+man men woman women people person child children boy girl time times day days
+night nights morning evening afternoon week weeks month months year years hour
+moment minute thing things way ways place part half end side world life death
+mind body heart hand hands head face eyes eye voice room floor door wall window
+light water air fire ground street house home point line sort kind number
+others rest whole least most fact case matter sense word words name names
+""".split())
+
 _CJK_SURNAMES = frozenset(
     "赵钱孙李周吴郑王冯陈蒋沈韩杨朱秦许何吕施张孔曹严华金魏陶姜谢邹苏潘葛范彭"
     "鲁韦马苗方俞任袁柳鲍史唐薛雷贺倪汤殷罗毕郝安常傅齐康伍余顾孟黄穆萧尹姚邵"
@@ -556,6 +572,20 @@ def _name_candidates(chunks: list[dict], glossary: dict | None = None,
             script_of[tok] = "latin"
             if not _sentence_start(src, m.start()):
                 midsentence[tok] = midsentence.get(tok, 0) + 1
+
+    # roles and apparatus: lower-case words the book puts after a determiner
+    for ch in chunks:
+        idx, src = ch["index"], ch["source"]
+        for m in _TERM_AFTER_DET.finditer(src):
+            tok = m.group(1)
+            if tok.endswith("s") and not tok.endswith(("ss", "us", "is", "as", "os")):
+                tok = tok[:-1]
+            if len(tok) < 6 or tok in _LATIN_STOP or tok in _COMMON_NOUN_STOP:
+                continue
+            counts[tok] = counts.get(tok, 0) + 1
+            first.setdefault(tok, idx)
+            script_of[tok] = "latin"
+            midsentence[tok] = midsentence.get(tok, 0) + 1
 
     # han: surname + 1..2 following han chars
     for ch in chunks:
@@ -735,6 +765,10 @@ def _learn_names(job: dict, idx: int, trans: str) -> dict:
     for cand in _name_candidates([chunk], g):
         name, n = cand["name"], cand["count"]
         if name in g or n < 3:
+            continue
+        if _name_part_only(src, name):
+            # "Little" only ever appears inside "Little Reuben": learning it as a
+            # name in its own right invents 小鲁本 as a person and pins it.
             continue
         pool = [t for t in by_count.get(n, []) if t not in used]
         if not pool:
@@ -4001,8 +4035,10 @@ def audit_glossary(job_id: str, round: int = 1, limit: int = 40,
             "howto": "给每个候选一个译法，或明确跳过："
                      "set_glossary(entries=[{term, rendering, kind, note}], "
                      "skip=[{term, why}])。kind 决定这件事有多硬：person / place / "
-                     "brand / work 是硬约束，全书都必须这么写；普通名词（社会、战争、"
-                     "稳定这类，常小写出现）写 kind='other'，只作提示不算硬要求。"
+                     "brand / work 是硬约束，全书都必须这么写；称谓、机构、器械这类"
+                     "术语（Director、incubator、Bokanovsky's Process）写 kind='term'，"
+                     "同样是硬约束——它们最容易一块一个叫法；"
+                     "真正随手可选的说法（社会/社群）才写 kind='other'，只作提示。"
                      "rendering 只写正文里真正会出现的最短形式（「伽马」而不是「伽马种姓」），"
                      "不要在 rendering 里加括号或并列，说明和变体放 note。"
                      "一个词有两种指称时写 senses=[{rendering, note}]。",
@@ -4050,7 +4086,7 @@ def set_glossary(job_id: str, entries: list | None = None,
                         "why": "目标语是中文，译法里没有汉字；要保留原样就让 rendering 与 term 相同"})
             continue
         kind = str(raw.get("kind") or "other").lower()
-        if kind not in ("person", "place", "brand", "work", "other"):
+        if kind not in ("person", "place", "brand", "work", "term", "other"):
             kind = "other"
         seen.add(term)
         clean[term] = rendering

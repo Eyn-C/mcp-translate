@@ -2680,6 +2680,36 @@ def main():
     stub7.shutdown()
     print("PASS R132 a scan that answers in prose counts as unscanned, not clean")
 
+    # R133: a repeated common noun is minable, and a pinned one is a hard
+    # constraint — the same incubator may not be 孵化箱 here and 孵育箱 there.
+    j9 = tool("open_job", {"title": "terms", "target_lang": "zh-CN",
+                           "chunk_chars": 9000, "source_text":
+                           "The incubator stood in the corner of the room.\n\n"
+                           "The incubator hummed softly all night long.\n\n"
+                           "The incubator was full of narrow glass tubes.\n\n"
+                           "The boy watched the incubator for a long while."})
+    a9 = tool("audit_glossary", {"job_id": j9["job_id"], "round": 1, "limit": 200})
+    mined = [c["term"] for c in a9["candidates"]]
+    assert "incubator" in mined, mined
+    s9 = tool("set_glossary", {"job_id": j9["job_id"], "round": 2, "entries": [
+        {"term": "incubator", "rendering": "孵化箱", "kind": "term"}]})
+    assert s9.get("ok") and "incubator" in (s9.get("accepted") or []), s9
+    p9 = tool("pull_chunk", {"job_id": j9["job_id"]})
+    good9 = ("孵化箱立在房间的角落里。\n\n孵化箱整夜轻轻地嗡嗡作响。\n\n"
+             "孵化箱里满是细长的玻璃管。\n\n那个男孩盯着孵化箱看了很久。")
+    bad9 = good9.replace("孵化箱", "孵育箱")
+    d9 = tool("deliver", {"job_id": j9["job_id"], "ticket": p9["ticket"], "text": bad9})
+    # The drift is caught, but the server fixes it itself rather than spending a
+    # regeneration: 孵育箱 occurs exactly as often as `incubator` does and the
+    # pinned rendering is missing, so the count identifies the variant.
+    assert d9.get("accepted") is True, d9
+    assert any(r.get("term") == "incubator" and r.get("from") == "孵育箱"
+               for r in (d9.get("repaired") or [])), d9.get("repaired")
+    stored9 = json.loads((Path(TMP) / "state" / "jobs" / (j9["job_id"] + ".json")
+                          ).read_text(encoding="utf-8"))["translations"]["0"]["text"]
+    assert "孵育箱" not in stored9 and stored9.count("孵化箱") == 4, stored9
+    print("PASS R133 a pinned common noun is mined, then drift is repaired")
+
     stub2.shutdown()
 
     stub.shutdown()
