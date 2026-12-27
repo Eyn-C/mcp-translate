@@ -1722,6 +1722,20 @@ def _never_bare(src: str, trans: str, term: str, tgt: str,
     return host, n
 
 
+def _count_term_loose(text: str, term: str) -> int:
+    """`_count_term` but tolerant of an inflected tail. The dictionary holds
+    "Solidarity Service"; the book writes "Solidarity Services"; with an exact
+    count the longer entry covers nothing, the shorter head is then demanded as a
+    stand-alone word, and a correct 团结礼拜 is refused twice and forced in."""
+    if not term:
+        return 0
+    t, hay = term.lower(), (text or "").lower()
+    if _LATIN_WORD.search(t):
+        return len(re.findall(r"(?<![a-z0-9])" + re.escape(t) + r"(?:s|es)?(?![a-z0-9])",
+                              hay))
+    return hay.count(t)
+
+
 def _nested_only(src: str, term: str, glossary: dict) -> bool:
     """Every occurrence of `term` sits inside a longer glossary term that also
     occurs here — `Ram` inside `Ram 1500`. The longer entry carries the meaning,
@@ -1729,7 +1743,7 @@ def _nested_only(src: str, term: str, glossary: dict) -> bool:
     inner = _count_term(src, term)
     if not inner:
         return False
-    covered = sum(_count_term(src, longer) for longer in glossary
+    covered = sum(_count_term_loose(src, longer) for longer in glossary
                   if longer != term and len(longer) > len(term) and term in longer)
     return covered >= inner
 
@@ -3377,8 +3391,12 @@ def _fix_hint(findings: list[dict], para_count: int,
             hints.append(f["detail"] + f" —— 重交时严格 {para_count} 段，段间空一行")
         elif kind == "glossary_miss":
             where = f.get("para_index") or []
+            covered = f.get("covered_by") or []
             hints.append(f'第 {where} 段里把 {f.get("term")!r} 译成 {f.get("expected")!r}，'
-                         f'整块重交一次（被拒的译文没有落盘，patch 无从下手）')
+                         f'整块重交一次（被拒的译文没有落盘，patch 无从下手）'
+                         + (f'；现在 {f.get("expected")!r} 只出现在'
+                            f'{"、".join(covered)} 里，需要它单独出现一次'
+                            if covered else ""))
             if src_paras and _also_a_place(src_paras, str(f.get("term") or "")):
                 # the same spelling is both a name and a place here, and no
                 # dictionary can say which one this paragraph means

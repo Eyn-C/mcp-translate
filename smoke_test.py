@@ -2721,6 +2721,26 @@ def main():
     assert "孵育箱" not in stored9 and stored9.count("孵化箱") == 4, stored9
     print("PASS R133 a pinned common noun is mined, then drift is repaired")
 
+    # R134: a term that the source only ever uses inside a longer pinned phrase
+    # must not be demanded on its own. "Solidarity Service" is in the sheet, the
+    # book writes "Solidarity Services", and a correct 团结礼拜 paid for it with
+    # two refusals and a forced chunk.
+    j10 = tool("open_job", {"title": "nested", "target_lang": "zh-CN",
+                            "chunk_chars": 9000, "source_text":
+                            "We have Ford's Day celebrations and Solidarity Services.\n\n"
+                            "The Solidarity Services ended with the loving cup."})
+    tool("set_glossary", {"job_id": j10["job_id"], "round": 2, "entries": [
+        {"term": "Solidarity", "rendering": "团结", "kind": "term"},
+        {"term": "Solidarity Service", "rendering": "团结礼拜", "kind": "term"}]})
+    p10 = tool("pull_chunk", {"job_id": j10["job_id"]})
+    d10 = tool("deliver", {"job_id": j10["job_id"], "ticket": p10["ticket"],
+                          "text": "我们现在有了福特的节日庆典，还有团结礼拜。\n\n"
+                                  "团结礼拜在传爱杯的仪式中结束。"})
+    assert d10.get("accepted") is True and not d10.get("forced"), d10
+    assert not [f for f in d10.get("findings") or []
+                if f.get("kind") == "glossary_miss"], d10.get("findings")
+    print("PASS R134 a term used only inside a longer pinned phrase is not demanded")
+
     stub2.shutdown()
 
     stub.shutdown()
